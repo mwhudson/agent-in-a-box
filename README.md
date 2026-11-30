@@ -39,7 +39,8 @@ aiab gc                     # remove containers whose directory is gone
 aiab lxc ...                # run lxc against the 'aiab' project
 ```
 
-`<agent>` is one of `claude`, `opencode`, or `copilot`. To vary how one runs —
+`<agent>` is one of `claude`, `opencode`, `copilot`, or (experimentally)
+`rhema`. To vary how one runs —
 Claude against OpenRouter, say — use a named execution variant:
 `aiab run --profile openrouter claude`. Profiles coordinate a small set of
 runtime concerns around the agent: environment, network domains, and optionally

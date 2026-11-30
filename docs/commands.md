@@ -29,7 +29,9 @@ the agent to work in (or use `--for DIR` on the commands that accept it).
 aiab run <agent> [--for DIR] [--add-mount DIR]... [--add-mount-rw DIR]... [--base RELEASE] [--profile NAME] [--no-git-guard] [--shell] [--no-tmux] [-- AGENT_ARGS...]
 ```
 
-- `<agent>` — `claude`, `opencode`, or `copilot`.
+- `<agent>` — `claude`, `opencode`, `copilot`, or `rhema` (experimental:
+  [Rhema Code](https://rhema.rs); it has no default provider, so in restricted
+  network mode `aiab net allow` the API domain of the one you log in to).
 - `--for DIR` — run the agent for `DIR` instead of the current directory; `DIR`
   is the container's working directory, mounted at `/work/<basename>`.
 - `--add-mount DIR` — mount `DIR` **read-only** into the container and record it for this directory (repeatable).
@@ -311,7 +313,7 @@ aiab unmount [--for DIR] DIR [DIR ...]
 ```
 
 `mount` records each `DIR` as an **extra mount for the project directory** and
-adds it to every agent container (`claude`, `opencode`, `copilot`) that
+adds it to every agent container (`claude`, `opencode`, `copilot`, `rhema`) that
 already exists for it. Because the set is recorded (in
 `~/.local/share/aiab/mounts.json`, keyed by the directory), it also reaches
 containers that don't exist yet: a different agent started for the same

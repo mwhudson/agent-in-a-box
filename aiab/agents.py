@@ -82,6 +82,25 @@ def _claude_install() -> list[Step]:
     ]
 
 
+# Rhema Code (rhema.rs), experimental. Its installer's --system puts the binary
+# in /usr/local/bin — in the template, like claude's apt package, rather than
+# ~/.local/bin in the shared home. Run as root, it also installs gob (the
+# `job` backend) beside it and, via --install-tools, apt-installs the ripgrep,
+# fd and jq its sessions assume. Re-running it is the upgrade; `rhema update`
+# from inside a session can't write /usr/local/bin, which is as intended.
+_RHEMA_INSTALL: list[Step] = [
+    (
+        "Installing rhema ...",
+        [
+            "bash",
+            "-c",
+            "set -e; curl -fsSL https://get.rhema.rs/code"
+            " | sh -s -- --system --install-tools",
+        ],
+    ),
+]
+
+
 def _ensure_opencode_permissive_config(config_host_dir: Path) -> None:
     """Write a permissive opencode.json into the container home if absent.
 
@@ -391,6 +410,31 @@ AGENTS: dict[str, Agent] = {
             ".copilot/logs/",
             ".copilot/ide/",
         ],
+    ),
+    "rhema": Agent(
+        command="rhema",
+        install_cmds=_RHEMA_INSTALL,
+        # No permission-skipping flag: Rhema Code runs every tool call with
+        # AllowAll (no approval gate is wired), and its default `local` sandbox
+        # runs bash right here in the container.
+        #
+        # No clipboard: rhema talks to the compositor through arboard rather than
+        # shelling out to wl-copy/wl-paste, so aiab's shims don't reach it; copy
+        # falls back to OSC 52. No attention mechanism either: rhema reports
+        # waiting only as an OSC 7501 sequence to the terminal.
+        #
+        # rhema.rs for the start-up update check, models.dev for the model
+        # catalogue. It has no default provider — the onboarding wizard asks — so
+        # restricted mode needs an `aiab net allow` for whichever one you pick.
+        api_domains=["rhema.rs", "models.dev"],
+        # ~/.config/rhema holds config.yaml, USER.md, skills/, subagents/, mcp/
+        # and secrets.age (the encrypted logins); ~/.local/state/rhema holds only
+        # secrets.key, which decrypts them. Both are shared as directories: rhema
+        # writes each file by renaming a temp file over it (EBUSY on a mounted
+        # file), and an empty pre-created secrets.key would be read as a corrupt
+        # key rather than a missing one. Saved sessions live in ~/.cache/rhema,
+        # which stays per-directory.
+        shared_paths=[".config/rhema/", ".local/state/rhema/"],
     ),
 }
 
