@@ -19,6 +19,7 @@ the agent to work in (or use `--for DIR` on the commands that accept it).
 - [aiab monitor](#aiab-monitor)
 - [aiab upgrade-templates](#aiab-upgrade-templates)
 - [aiab list](#aiab-list)
+- [aiab transcript-grep](#aiab-transcript-grep)
 - [aiab gc](#aiab-gc)
 - [aiab lxc](#aiab-lxc)
 
@@ -944,6 +945,42 @@ it's marked `applies on next run`.
 The bare base/template containers are omitted. With `--for DIR`, shows only the
 containers for that project directory. For the raw LXD view, use `aiab lxc
 list`.
+
+## aiab transcript-grep
+
+```
+aiab transcript-grep [-i] [-F] [--tools] PATTERN
+```
+
+Searches the session transcripts of every directory at once, for when you
+remember what a session was about but not which project (or agent) it ran in.
+Each directory's sessions live in its own [agent
+home](concepts.md#how-it-works), so an agent's own resume picker only ever
+sees the one directory's; this looks across all of them from the host.
+
+PATTERN is a Python regular expression (`-F` for a literal string, `-i` to
+ignore case). By default only the conversation is searched — your prompts and
+the agent's replies. `--tools` adds tool calls and their output, which is
+where an issue number or an error message often turns up, along with a lot
+more noise.
+
+Matching sessions are listed oldest first, so the newest is nearest the
+prompt, each with its directory, title, the first few matches and the command
+that resumes it:
+
+```
+/home/me/src/myproj  [claude]  2026-11-12 21:39
+  Investigate netproxy counting issue
+  user: why does the monitor count apt dist-upgrade traffic twice?
+  ... and 5 more matches
+  resume: cd /home/me/src/myproj && aiab run claude -- --resume ee48e7cc-…
+```
+
+Only Claude Code sessions are searched so far. Sessions from before each
+directory had its own home are still in the shared agent home; they are
+searched too, but listed with the transcript's file and the container path it
+ran in, since aiab no longer knows the host directory and can't resume them.
+Exits 1 when nothing matches.
 
 ## aiab gc
 

@@ -60,6 +60,7 @@ from . import provision
 from . import release
 from . import shellwin
 from . import state
+from . import transcripts
 
 CONFIG_CONTAINER_PATH: str = CONTAINER_HOME  # agent home dir is mounted here
 
@@ -2815,6 +2816,68 @@ def _print_container(conn: lxd.Lxd, name: str, status: str) -> None:
     if source and "source" in source:
         policy = state.get_network(source["source"])
         print(f"  network: {_fmt_network(policy, masked)}")
+
+
+# --------------------------------------------------------------------------
+# transcript-grep
+# --------------------------------------------------------------------------
+
+
+def _print_hit(hit: transcripts.Hit) -> None:
+    when = (hit.last_time or "")[:16].replace("T", " ")
+    where = (
+        hit.source.project or f"{hit.cwd or '?'} (shared {hit.source.home_key} home)"
+    )
+    print(f"{where}  [{hit.source.home_key}]  {when}")
+    if hit.title:
+        print(f"  {hit.title}")
+    for role, snippet in hit.snippets:
+        print(f"  {role}: {snippet}")
+    more = hit.count - len(hit.snippets)
+    if more > 0:
+        print(f"  ... and {more} more match{'es' if more != 1 else ''}")
+    resume = transcripts.resume_command(hit)
+    print(f"  resume: {resume}" if resume else f"  file: {hit.path}")
+
+
+@main.command(name="transcript-grep")
+@click.argument("pattern")
+@click.option("-i", "--ignore-case", is_flag=True, help="match case-insensitively")
+@click.option(
+    "-F",
+    "--fixed-strings",
+    is_flag=True,
+    help="treat PATTERN as a literal string, not a regular expression",
+)
+@click.option(
+    "--tools",
+    is_flag=True,
+    help="search tool calls and their output too, not just the conversation",
+)
+def transcript_grep(
+    pattern: str, ignore_case: bool, fixed_strings: bool, tools: bool
+) -> None:
+    """Find agent sessions, in any directory, whose transcript matches PATTERN.
+
+    PATTERN is a Python regular expression. Only Claude Code sessions are
+    searched so far. Each match shows the directory it ran in and the command
+    that resumes it; the newest session is listed last.
+    """
+    try:
+        regex = re.compile(
+            re.escape(pattern) if fixed_strings else pattern,
+            re.IGNORECASE if ignore_case else 0,
+        )
+    except re.error as e:
+        raise click.BadParameter(str(e), param_hint="PATTERN")
+    hits = transcripts.search(regex, tools=tools)
+    if not hits:
+        print("No matching sessions.", file=sys.stderr)
+        sys.exit(1)
+    for i, hit in enumerate(hits):
+        if i:
+            print()
+        _print_hit(hit)
 
 
 @main.command(name="list")
