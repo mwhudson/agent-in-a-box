@@ -976,11 +976,17 @@ that resumes it:
   resume: cd /home/me/src/myproj && aiab run claude -- --resume ee48e7cc-…
 ```
 
-Only Claude Code sessions are searched so far. Sessions from before each
-directory had its own home are still in the shared agent home; they are
-searched too, but listed with the transcript's file and the container path it
-ran in, since aiab no longer knows the host directory and can't resume them.
-Exits 1 when nothing matches.
+Claude Code and opencode sessions are searched; Copilot's aren't yet.
+opencode's database is opened read-only, so it is safe to search while
+opencode is running. Subagents' own sessions are left out — what they found
+comes back to the session that started them, and that's the one you'd
+resume.
+
+Sessions from before each directory had its own home are still in the shared
+agent home; they are searched too, but listed with the transcript's file (for
+opencode, the database and session id) and the container path they ran in,
+since aiab no longer knows the host directory and can't resume them. Exits 1
+when nothing matches.
 
 ## aiab gc
 

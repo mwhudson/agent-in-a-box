@@ -1,10 +1,12 @@
 # Tests for aiab.transcripts and the `aiab transcript-grep` command.
 #
-# All tests redirect the state dirs to a tmp dir and lay out Claude
-# transcripts there by hand, in the shape Claude Code writes them.
+# All tests redirect the state dirs to a tmp dir and lay out transcripts
+# there by hand: Claude's JSONL files, and an opencode database with the
+# columns of opencode 1.19's schema that the search reads.
 
 import json
 import re
+import sqlite3
 
 import click.testing
 import pytest
@@ -154,9 +156,128 @@ def test_shared_home_is_searched_but_not_resumable(tmp_path):
 
 
 def test_other_agents_homes_are_ignored(tmp_path):
-    home = _dir_home(tmp_path, "/home/me/proj", home_key="opencode")
+    home = _dir_home(tmp_path, "/home/me/proj", home_key="copilot")
     _write(home, "s1", [_user("needle")])
     assert _search("needle") == []
+
+
+_OPENCODE_SCHEMA = """
+CREATE TABLE session (
+    id text PRIMARY KEY, parent_id text, directory text NOT NULL,
+    title text NOT NULL, time_updated integer NOT NULL);
+CREATE TABLE message (
+    id text PRIMARY KEY, session_id text NOT NULL, data text NOT NULL);
+CREATE TABLE part (
+    id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL,
+    time_created integer NOT NULL, data text NOT NULL);
+"""
+
+
+def _opencode_db(home, sessions):
+    """sessions: {id: (parent_id, title, [(role, part), ...])}"""
+    db = home / transcripts.OPENCODE_DB
+    db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(db)
+    conn.executescript(_OPENCODE_SCHEMA)
+    n = 0
+    for sid, (parent, title, parts) in sessions.items():
+        conn.execute(
+            "INSERT INTO session VALUES (?, ?, '/work/proj', ?, 1793669906278)",
+            (sid, parent, title),
+        )
+        for role, part in parts:
+            n += 1
+            conn.execute(
+                "INSERT INTO message VALUES (?, ?, ?)",
+                (f"m{n}", sid, json.dumps({"role": role})),
+            )
+            conn.execute(
+                "INSERT INTO part VALUES (?, ?, ?, ?, ?)",
+                (f"p{n}", f"m{n}", sid, n, json.dumps(part)),
+            )
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _text(t, **extra):
+    return {"type": "text", "text": t, **extra}
+
+
+def test_finds_opencode_session(tmp_path):
+    home = _dir_home(tmp_path, "/home/me/proj", home_key="opencode")
+    _opencode_db(
+        home,
+        {
+            "ses_a": (
+                None,
+                "Udev evaluation",
+                [
+                    ("user", _text("should we add udev?")),
+                    ("assistant", {"type": "reasoning", "text": "udev"}),
+                    ("assistant", _text("udev is fine")),
+                    ("user", _text("udev file contents", synthetic=True)),
+                ],
+            ),
+            "ses_b": (None, "Other", [("user", _text("nothing here"))]),
+        },
+    )
+    [hit] = _search("udev")
+    assert hit.agent == "opencode"
+    assert hit.session_id == "ses_a"
+    assert hit.title == "Udev evaluation"
+    assert hit.cwd == "/work/proj"
+    assert hit.count == 2
+    assert [role for role, _ in hit.snippets] == ["user", "assistant"]
+    assert hit.last_time == "2026-11-03T01:38:26.278Z"
+    assert transcripts.resume_command(hit) == (
+        "cd /home/me/proj && aiab run opencode -- --session ses_a"
+    )
+
+
+def test_opencode_tools_and_subagents(tmp_path):
+    home = _dir_home(tmp_path, "/home/me/proj", home_key="opencode")
+    tool = {
+        "type": "tool",
+        "tool": "bash",
+        "state": {"status": "completed", "input": {"cmd": "lp 4242"}, "output": "E9"},
+    }
+    _opencode_db(
+        home,
+        {
+            "ses_a": (None, "Parent", [("assistant", tool)]),
+            "ses_c": ("ses_a", "Sub", [("assistant", _text("needle"))]),
+        },
+    )
+    assert _search("4242") == []
+    assert [h.session_id for h in _search("4242", tools=True)] == ["ses_a"]
+    assert [h.session_id for h in _search("E9", tools=True)] == ["ses_a"]
+    assert _search("needle") == []
+
+
+def test_opencode_shared_home_shows_the_database(tmp_path):
+    db = _opencode_db(
+        tmp_path / "opencode" / "home",
+        {"ses_old": (None, "Old", [("user", _text("needle"))])},
+    )
+    runner = click.testing.CliRunner()
+    r = runner.invoke(main, ["transcript-grep", "needle"])
+    assert r.exit_code == 0, r.output
+    assert "/work/proj (shared opencode home)" in r.output
+    assert f"file: {db} (session ses_old)" in r.output
+
+
+def test_unreadable_opencode_db_is_a_warning(tmp_path):
+    home = _dir_home(tmp_path, "/home/me/proj", home_key="opencode")
+    db = home / transcripts.OPENCODE_DB
+    db.parent.mkdir(parents=True)
+    db.write_text("not a database")
+    _write(_dir_home(tmp_path, "/home/me/proj"), "s1", [_user("needle")])
+    runner = click.testing.CliRunner()
+    r = runner.invoke(main, ["transcript-grep", "needle"])
+    assert r.exit_code == 0, r.output
+    assert "couldn't search" in r.output
+    assert "--resume s1" in r.output
 
 
 def test_newest_session_last(tmp_path):

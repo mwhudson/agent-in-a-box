@@ -22,15 +22,29 @@
 # who remembers *what* a session was about but not *where* it ran. This module
 # looks across every directory's homes at once, which only the host can do.
 #
-# Only Claude Code is understood so far: its transcripts are one JSONL file
-# per session under ~/.claude/projects/<mangled cwd>/<session id>.jsonl. A
-# session's subagents write theirs beneath a <session id>/ directory next to
-# it; those are left out, since the session that matters is the one you'd
-# resume.
+# Two agents are understood:
+#
+# - Claude Code writes one JSONL file per session under
+#   ~/.claude/projects/<mangled cwd>/<session id>.jsonl.
+# - opencode keeps every session in one SQLite database,
+#   ~/.local/share/opencode/opencode.db: a session table, and each message's
+#   content split into rows of a part table. Checked against opencode 1.19's
+#   schema. opencode 2 adds session_message/session_input tables that were
+#   empty in the only database looked at, so whether it still writes parts
+#   is unconfirmed. The database is mostly an event log (a gigabyte, against
+#   tens of megabytes of parts), which is never read here. It is opened
+#   read-only, and may be open in a running opencode at the same time.
+#
+# Copilot isn't understood yet.
+#
+# Both agents give a subagent a session of its own (a <session id>/
+# directory beside a Claude transcript, a session with a parent_id in
+# opencode). Those are left out: the session that matters is the one you'd
+# resume, and what a subagent found comes back to it as tool output.
 #
 # Homes from before per-directory homes existed (commit f173066) are still in
 # the per-agent shared home, which nothing migrated, so that's searched too.
-# The project directory isn't recorded for those; the transcript's own cwd
+# The project directory isn't recorded for those; the session's own cwd
 # (a container path) is all there is to go on.
 
 from __future__ import annotations
@@ -38,6 +52,9 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sqlite3
+import sys
+from datetime import datetime, timezone
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +65,12 @@ from . import state
 _CONTEXT = 60
 # Matches shown per session; the count says how many more there were.
 MAX_SNIPPETS = 3
+
+# Where opencode keeps its database, relative to its home.
+OPENCODE_DB = ".local/share/opencode/opencode.db"
+
+# The agent flag that resumes a session by id.
+_RESUME_FLAG = {"claude": "--resume", "opencode": "--session"}
 
 
 @dataclass
@@ -62,12 +85,17 @@ class Source:
     home: Path
     project: str | None
 
+    @property
+    def agent(self) -> str:
+        return _agent_of(self.home_key)
+
 
 @dataclass
 class Hit:
     """A session with at least one match."""
 
     source: Source
+    # The transcript file, or for opencode the database holding the session.
     path: Path
     session_id: str
     title: str | None
@@ -79,13 +107,20 @@ class Hit:
 
     @property
     def agent(self) -> str:
-        return self.source.home_key.split("@", 1)[0]
+        return self.source.agent
 
     @property
     def profile(self) -> str | None:
         """The isolated profile the session ran under, if any."""
         _, _, profile = self.source.home_key.partition("@")
         return profile or None
+
+    def add(self, role: str, text: str, pattern: re.Pattern[str]) -> None:
+        """Count pattern's matches in text, keeping the first few as snippets."""
+        for m in pattern.finditer(text):
+            self.count += 1
+            if len(self.snippets) < MAX_SNIPPETS:
+                self.snippets.append((role, _snippet(text, m)))
 
 
 def sources() -> Iterator[Source]:
@@ -115,9 +150,14 @@ def sources() -> Iterator[Source]:
                 yield Source(d.name, d / "home", None)
 
 
+def _agent_of(home_key: str) -> str:
+    """The agent a home key belongs to: 'claude' for 'claude@openrouter'."""
+    return home_key.split("@", 1)[0]
+
+
 def _understood(home_key: str) -> bool:
-    # Only Claude Code's transcripts are understood (see the module header).
-    return home_key.split("@", 1)[0] == "claude"
+    # The agents whose transcripts are understood (see the module header).
+    return _agent_of(home_key) in _RESUME_FLAG
 
 
 def _blocks_text(content: object, tools: bool) -> Iterator[str]:
@@ -166,7 +206,7 @@ def _snippet(text: str, m: re.Match[str]) -> str:
     return ("…" if start else "") + s + ("…" if end < len(text) else "")
 
 
-def search_file(
+def search_claude(
     path: Path, source: Source, pattern: re.Pattern[str], tools: bool
 ) -> Hit | None:
     """Search one Claude transcript; a Hit if anything in it matched."""
@@ -194,10 +234,7 @@ def search_file(
             for role, text in _record_texts(record, tools):
                 if role == "user" and first_prompt is None:
                     first_prompt = " ".join(text.split())[:80]
-                for m in pattern.finditer(text):
-                    hit.count += 1
-                    if len(hit.snippets) < MAX_SNIPPETS:
-                        hit.snippets.append((role, _snippet(text, m)))
+                hit.add(role, text, pattern)
     if not hit.count:
         return None
     if hit.title is None:
@@ -205,15 +242,109 @@ def search_file(
     return hit
 
 
+def _iso_ms(ms: int | None) -> str | None:
+    """An opencode timestamp (epoch ms) in the UTC ISO form Claude writes,
+    so the two agents' sessions sort together."""
+    if ms is None:
+        return None
+    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    return f"{dt:%Y-%m-%dT%H:%M:%S}.{ms % 1000:03d}Z"
+
+
+def _open_readonly(db: Path) -> sqlite3.Connection:
+    """Open an SQLite database without writing to it.
+
+    mode=ro still reads the write-ahead log, so it sees what a running
+    opencode wrote moments ago. It can fail where the log's index can't be
+    set up read-only (no -shm file and no writer to make one), so fall back to
+    immutable=1, which skips the log and may miss the newest writes.
+    """
+    uri = db.resolve().as_uri()
+    try:
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        return conn
+    except sqlite3.Error:
+        return sqlite3.connect(f"{uri}?immutable=1", uri=True)
+
+
+# One row per text or tool part of a top-level session, in session order.
+_OPENCODE_PARTS = """
+SELECT s.id, s.title, s.directory, s.time_updated,
+       json_extract(m.data, '$.role'), p.data
+FROM session s
+JOIN part p ON p.session_id = s.id
+JOIN message m ON m.id = p.message_id
+WHERE s.parent_id IS NULL
+  AND json_extract(p.data, '$.type') IN ('text', 'tool')
+ORDER BY s.id, p.time_created, p.id
+"""
+
+
+def _opencode_texts(part: dict, tools: bool) -> Iterator[str]:
+    """The searchable text in one opencode part.
+
+    Synthetic text is opencode's own (injected file contents and the like),
+    not the conversation, so it's skipped like Claude's meta records.
+    """
+    if part.get("type") == "text":
+        if not part.get("synthetic") and part.get("text"):
+            yield str(part["text"])
+    elif tools and part.get("type") == "tool":
+        st = part.get("state")
+        if not isinstance(st, dict):
+            return
+        if st.get("input"):
+            yield json.dumps(st["input"], ensure_ascii=False)
+        for key in ("output", "error"):
+            if st.get(key):
+                yield str(st[key])
+
+
+def search_opencode(
+    db: Path, source: Source, pattern: re.Pattern[str], tools: bool
+) -> list[Hit]:
+    """Search one opencode database; a Hit per session that matched."""
+    hits: dict[str, Hit] = {}
+    try:
+        conn = _open_readonly(db)
+        try:
+            rows = conn.execute(_OPENCODE_PARTS)
+            for sid, title, cwd, updated, role, data in rows:
+                try:
+                    part = json.loads(data)
+                except ValueError:
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                for text in _opencode_texts(part, tools):
+                    hit = hits.get(sid)
+                    if hit is None:
+                        hit = Hit(source, db, sid, title, cwd, _iso_ms(updated))
+                    hit.add(str(role), text, pattern)
+                    if hit.count:
+                        hits[sid] = hit
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        print(f"Warning: couldn't search {db}: {e}", file=sys.stderr)
+    return list(hits.values())
+
+
 def search(pattern: re.Pattern[str], tools: bool = False) -> list[Hit]:
     """Every matching session, oldest first (so the newest ends up nearest
     the prompt)."""
-    hits = []
+    hits: list[Hit] = []
     for source in sources():
-        for path in sorted(source.home.glob(".claude/projects/*/*.jsonl")):
-            hit = search_file(path, source, pattern, tools)
-            if hit:
-                hits.append(hit)
+        if source.agent == "claude":
+            for path in sorted(source.home.glob(".claude/projects/*/*.jsonl")):
+                hit = search_claude(path, source, pattern, tools)
+                if hit:
+                    hits.append(hit)
+        elif source.agent == "opencode":
+            db = source.home / OPENCODE_DB
+            if db.is_file():
+                hits.extend(search_opencode(db, source, pattern, tools))
     hits.sort(key=lambda h: h.last_time or "")
     return hits
 
@@ -230,5 +361,6 @@ def resume_command(hit: Hit) -> str | None:
     profile = f"--profile {hit.profile} " if hit.profile else ""
     return (
         f"cd {shlex.quote(project)} && "
-        f"aiab run {profile}{hit.agent} -- --resume {hit.session_id}"
+        f"aiab run {profile}{hit.agent} -- "
+        f"{_RESUME_FLAG[hit.agent]} {hit.session_id}"
     )

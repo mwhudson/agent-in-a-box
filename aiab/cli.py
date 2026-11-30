@@ -2837,7 +2837,13 @@ def _print_hit(hit: transcripts.Hit) -> None:
     if more > 0:
         print(f"  ... and {more} more match{'es' if more != 1 else ''}")
     resume = transcripts.resume_command(hit)
-    print(f"  resume: {resume}" if resume else f"  file: {hit.path}")
+    if resume:
+        print(f"  resume: {resume}")
+    elif hit.path.stem == hit.session_id:
+        print(f"  file: {hit.path}")
+    else:
+        # One database holding many sessions (opencode's).
+        print(f"  file: {hit.path} (session {hit.session_id})")
 
 
 @main.command(name="transcript-grep")
@@ -2859,8 +2865,8 @@ def transcript_grep(
 ) -> None:
     """Find agent sessions, in any directory, whose transcript matches PATTERN.
 
-    PATTERN is a Python regular expression. Only Claude Code sessions are
-    searched so far. Each match shows the directory it ran in and the command
+    PATTERN is a Python regular expression. Claude Code and opencode
+    sessions are searched. Each match shows the directory it ran in and the command
     that resumes it; the newest session is listed last.
     """
     try:
