@@ -79,10 +79,10 @@ def _configure_sudo_proxy_env(container: Container) -> None:
 
 
 # NOTE: the profile.d / sudoers fixups above are written into the template at
-# build time (_create) and refreshed on `aiab upgrade-templates`
-# (update_template); session containers inherit them by being cloned from the
-# template, so `aiab run` does no per-session tweak step. The trade-off: a new
-# fixup only reaches sessions after the template is rebuilt or upgraded.
+# build time (_create) and refreshed by `aiab upgrade` (upgrade_in_place);
+# session containers inherit them by being cloned from the template, so `aiab
+# run` does no per-session tweak step. The trade-off: a new fixup only reaches
+# a session after its template is rebuilt or the session itself is upgraded.
 
 
 def provision_base(
@@ -207,13 +207,16 @@ def _create(
 
 
 def update_template(
-    container: Container, *, update_cmds: list[Step], container_user: int = 0
+    container: Container,
+    *,
+    update_cmds: list[Step],
+    container_user: int = 0,
+    system_packages: bool = True,
 ) -> bool:
     """Update an existing template container and stop it again.
 
-    Starts the container, runs apt-get update/dist-upgrade, then runs
-    update_cmds (same format as install_cmds), then stops it. Returns False
-    (and prints a note) if the container does not exist.
+    Starts the container, runs upgrade_in_place() on it, then stops it.
+    Returns False (and prints a note) if the container does not exist.
     """
     if not container.exists():
         print(
@@ -226,19 +229,45 @@ def update_template(
         print(f"Starting '{container.name}' ...", file=sys.stderr)
         container.start()
 
-    print("Updating packages ...", file=sys.stderr)
-    container.exec(["apt-get", "update", "-q"], stdout=subprocess.DEVNULL)
-    container.exec(["apt-get", "dist-upgrade", "-y", "-q"], stdout=subprocess.DEVNULL)
-
-    # Templates built before the snippet existed pick it up on upgrade.
-    _add_local_bin_to_path(container)
-    _configure_sudo_proxy_env(container)
-
-    for description, cmd in update_cmds:
-        print(description, file=sys.stderr)
-        container.exec(cmd, stdout=subprocess.DEVNULL)
+    upgrade_in_place(
+        container, update_cmds=update_cmds, system_packages=system_packages
+    )
 
     print(f"Stopping '{container.name}' (template) ...", file=sys.stderr)
     container.stop()
     print(f"'{container.name}' updated.\n", file=sys.stderr)
     return True
+
+
+def upgrade_in_place(
+    container: Container,
+    *,
+    update_cmds: list[Step],
+    system_packages: bool,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Upgrade a running container: a template, or a directory's own.
+
+    With system_packages, runs apt-get update/dist-upgrade first; then
+    refreshes the profile.d/sudoers fixups and runs update_cmds (same format
+    as install_cmds). env is set for every command — the proxy variables, in
+    a restricted session container (see aiab.lifecycle.upgrade_proxy).
+    """
+    prefix = ["env", *(f"{k}={v}" for k, v in (env or {}).items())] if env else []
+    if system_packages:
+        print("Updating packages ...", file=sys.stderr)
+        container.exec([*prefix, "apt-get", "update", "-q"], stdout=subprocess.DEVNULL)
+        container.exec(
+            [*prefix, "apt-get", "dist-upgrade", "-y", "-q"],
+            stdout=subprocess.DEVNULL,
+        )
+
+    # Containers built before the snippets existed pick them up on upgrade.
+    # The sudoers one matters to the upgrade itself: an installer that sudos
+    # needs the proxy variables to survive it.
+    _add_local_bin_to_path(container)
+    _configure_sudo_proxy_env(container)
+
+    for description, cmd in update_cmds:
+        print(description, file=sys.stderr)
+        container.exec([*prefix, *cmd], stdout=subprocess.DEVNULL)

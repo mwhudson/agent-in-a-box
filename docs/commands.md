@@ -17,7 +17,7 @@ the agent to work in (or use `--for DIR` on the commands that accept it).
 - [aiab profile](#aiab-profile)
 - [aiab opencode](#aiab-opencode)
 - [aiab monitor](#aiab-monitor)
-- [aiab upgrade-templates](#aiab-upgrade-templates)
+- [aiab upgrade](#aiab-upgrade)
 - [aiab list](#aiab-list)
 - [aiab transcript-grep](#aiab-transcript-grep)
 - [aiab gc](#aiab-gc)
@@ -428,8 +428,11 @@ Caveats:
   agent can reach over an allowed CONNECT, it can tunnel arbitrary data
   through. The threat model is "keep the agent from wandering", same as the
   filesystem sandbox.
-- Template provisioning and `aiab upgrade-templates` are unaffected — they
+- Template provisioning and `aiab upgrade --template` are unaffected — they
   need apt and the agent installers, and don't run agent-authored code.
+  Upgrading a directory's own container (`aiab upgrade`) does go through the
+  directory's rules, plus the domains the agent's installer needs; see
+  [aiab upgrade](#aiab-upgrade).
 
 ## aiab base
 
@@ -464,7 +467,7 @@ in-development release works as a base before it is published to the release
 Each agent gets its own template **per release**. The default release keeps the
 plain template name (`claude`); other releases get a separate template
 (`claude-base-2204`), built lazily the first time you run an agent for a
-directory set to that release. `aiab upgrade-templates` refreshes every
+directory set to that release. `aiab upgrade --template` refreshes every
 template that exists, whatever its release.
 
 Changing a directory's base takes effect on the next `aiab run` there: if the
@@ -904,21 +907,44 @@ see every agent running for the directory and switch between them (`C-b w`)
 without moving the other terminal's view. When your agent exits, only your
 session goes away — the other terminals and their agents carry on.
 
-## aiab upgrade-templates
+## aiab upgrade
 
 ```
-aiab upgrade-templates [AGENT ...]
+aiab upgrade [AGENT ...] [--for DIR | --all | --template]
+             [--system-packages | --no-system-packages]
 ```
 
-Updates template containers in place. With no arguments, updates all template
-containers that currently exist — including the per-release templates an agent
-picks up via [`aiab base`](#aiab-base). Pass one or more agent names to update
-only those (still across every release each has a template for).
+Reinstalls agents in place, fetching their latest versions, without
+recreating any container. With no `AGENT`, every agent.
 
-Each update starts the template container, runs `apt-get update` and
-`dist-upgrade`, re-runs the agent installer (which fetches the latest version),
-then stops the container again. Session containers cloned afterwards include the
-updates; existing session containers are not affected.
+- By default it upgrades the agents' containers for the current directory, or
+  for `DIR` with `--for` (isolated-profile containers included).
+- `--all` upgrades the agents' containers for every directory.
+- `--template` upgrades the template containers new session containers are
+  cloned from, including the per-release ones an agent picks up via
+  [`aiab base`](#aiab-base). Existing session containers are not affected by
+  this one.
+
+Each upgrade re-runs the agent's installer. `--system-packages` also runs
+`apt-get update` and `dist-upgrade` first; it is on by default for templates
+and off for directory containers, where you may have installed things of your
+own.
+
+A stopped container is started for the upgrade and stopped again afterwards
+(unless a session has started in it meanwhile). An agent already running in a
+container carries on with the version it started with; restart it to pick up
+the new one.
+
+In a directory whose network is restricted, the upgrade goes through a proxy
+of its own: the directory's rules apply, plus the domains the agent's installer
+fetches from (for example GitHub releases for rhema, npm for copilot), which
+are allowed only for the upgrade and never for the agent's own sessions. A
+host the rules don't cover is refused at once rather than parked for `aiab
+monitor` to ask about; the error names the proxy log, and `aiab net allow`
+lets it through next time.
+
+`aiab upgrade-templates [AGENT ...]`, the old name for `aiab upgrade
+--template`, still works.
 
 ## aiab list
 

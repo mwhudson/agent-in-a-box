@@ -16,7 +16,7 @@
 # aiab.cli - the `aiab` command-line front end.
 #
 # A Click group with a command per verb (run, stop, remove, mv, forget, mount,
-# unmount, net, upgrade-templates, list, gc, lxc). The LXD engine
+# unmount, net, upgrade, list, gc, lxc). The LXD engine
 # (Lxd/Container) lives in aiab.lxd, provisioning in aiab.provision, the
 # per-agent data in aiab.agents, and the filtering-proxy/idle-stop plumbing in
 # aiab.lifecycle; this module just parses arguments and orchestrates. The Lxd
@@ -2726,19 +2726,14 @@ def monitor(
 
 
 # --------------------------------------------------------------------------
-# upgrade-templates
+# upgrade
 # --------------------------------------------------------------------------
 
 
-@main.command("upgrade-templates")
-@click.argument("which", nargs=-1, type=AGENT_CHOICE, metavar="[AGENT]...")
-@click.pass_obj
-def upgrade_templates(conn: lxd.Lxd, which: tuple[str, ...]) -> None:
-    """apt upgrade + reinstall the agent in template containers.
-
-    With no arguments, updates all template containers that currently exist —
-    including alternate-release templates (see `aiab base`).
-    """
+def _upgrade_templates(
+    conn: lxd.Lxd, which: tuple[str, ...], system_packages: bool
+) -> None:
+    """Upgrade every template container of the named agents (default: all)."""
     targets = which or agents.AGENT_NAMES
     instance_names = conn.instances()
     updated = skipped = 0
@@ -2754,10 +2749,230 @@ def upgrade_templates(conn: lxd.Lxd, which: tuple[str, ...]) -> None:
                 conn.container(name),
                 update_cmds=cfg.upgrade_cmds,
                 container_user=CONTAINER_USER,
+                system_packages=system_packages,
             )
             updated += ok
             skipped += not ok
     print(f"Done: {updated} updated, {skipped} skipped.", file=sys.stderr)
+
+
+def _session_source_dir(container: lxd.Container) -> Path | None:
+    """The directory a session container was made for, from its source device."""
+    for dev_name, dev in container.devices().items():
+        if dev.get("type") == "disk" and lxd.is_source_device(dev_name, container.name):
+            source = dev.get("source")
+            return Path(source) if source else None
+    return None
+
+
+def _all_sessions(
+    conn: lxd.Lxd, which: tuple[str, ...]
+) -> Iterator[tuple[str, Path, lxd.Container]]:
+    """Yield (agent, dir, container) for every session container of the agents.
+
+    A container's agent is worked out by recomputing its name from the
+    directory on its source device, under each of the agent's prefixes, rather
+    than by parsing the name. One whose directory has gone is skipped with a
+    note: it has no network policy to upgrade it under, and `aiab gc` would
+    remove it anyway.
+    """
+    targets = which or agents.AGENT_NAMES
+    for name in sorted(conn.instances()):
+        if release.is_base_container_name(name, agents.AGENT_NAMES):
+            continue
+        container = conn.container(name)
+        source = _session_source_dir(container)
+        if source is None:
+            continue
+        for agent in targets:
+            if any(
+                lxd.container_name_for_dir(source, prefix) == name
+                for prefix in profiles.session_prefixes(agent)
+            ):
+                if source.is_dir():
+                    yield agent, source, container
+                else:
+                    print(
+                        f"Skipping '{name}': {source} no longer exists "
+                        "(see 'aiab gc').",
+                        file=sys.stderr,
+                    )
+                break
+
+
+def _upgrade_session(
+    conn: lxd.Lxd,
+    container: lxd.Container,
+    agent: str,
+    work_dir: Path,
+    system_packages: bool,
+) -> bool:
+    """Upgrade one session container in place; return whether it worked.
+
+    A stopped container is started for the upgrade, with its NIC set the way
+    the directory's network policy says (as the next `aiab run` would), and
+    stopped again afterwards unless a session has started in it meanwhile. In
+    restricted mode the upgrade goes through a proxy of its own that also
+    allows the agent's upgrade_domains (see lifecycle.upgrade_proxy).
+    """
+    cfg = agents.get(agent)
+    print(f"=== {container.name} ({work_dir}) ===", file=sys.stderr)
+    # Asked before taking the lock ourselves, which would make it say yes.
+    busy = lifecycle.session_in_use(container.name)
+    started = False
+    ok = True
+    with lifecycle.hold_session_lock(container):
+        if container.status() != "RUNNING":
+            nics = conn.profile_nic_names()
+            if state.get_network(work_dir)["mode"] == state.MODE_RESTRICTED:
+                container.mask_profile_devices(nics)
+            else:
+                container.unmask_profile_devices(nics)
+            print(f"Starting '{container.name}' ...", file=sys.stderr)
+            container.start()
+            started = True
+        else:
+            busy = busy or lifecycle.has_live_background_session(container, agent)
+        # The NIC as it actually is, not as the policy says it should be: a
+        # running container only takes a mode change on its next run.
+        masked = any(dev.get("type") == "none" for dev in container.devices().values())
+        profile_name = container.get_config("user.aiab_profile") or None
+        try:
+            with contextlib.ExitStack() as stack:
+                env = (
+                    stack.enter_context(
+                        lifecycle.upgrade_proxy(
+                            container, work_dir, agent, profile_name
+                        )
+                    )
+                    if masked
+                    else {}
+                )
+                provision.upgrade_in_place(
+                    container,
+                    update_cmds=cfg.upgrade_cmds,
+                    system_packages=system_packages,
+                    env=env,
+                )
+        except subprocess.CalledProcessError as e:
+            ok = False
+            print(f"Upgrade failed: {e}", file=sys.stderr)
+            if masked:
+                log = netproxy.PROXY_DIR / f"{container.name}.log"
+                print(
+                    f"The network is restricted here; if something was refused, "
+                    f"{log} names it, and 'aiab net allow --for {work_dir}' "
+                    "lets it through.",
+                    file=sys.stderr,
+                )
+    if started:
+        if lifecycle.session_in_use(container.name):
+            print(
+                f"Leaving '{container.name}' running: a session started in it.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Stopping '{container.name}' ...", file=sys.stderr)
+            _stop_session(container)
+    elif busy and ok:
+        print(
+            f"{agent} is running in '{container.name}'; restart it to pick up "
+            "the new version.",
+            file=sys.stderr,
+        )
+    if ok:
+        print(f"'{container.name}' upgraded.\n", file=sys.stderr)
+    return ok
+
+
+@main.command()
+@click.argument("which", nargs=-1, type=AGENT_CHOICE, metavar="[AGENT]...")
+@click.option(
+    "--template",
+    "templates",
+    is_flag=True,
+    help="upgrade the agents' template containers",
+)
+@click.option(
+    "--for",
+    "for_dir",
+    metavar="DIR",
+    type=_DIR,
+    default=None,
+    help="upgrade the containers for DIR (default: current directory)",
+)
+@click.option(
+    "--all",
+    "all_dirs",
+    is_flag=True,
+    help="upgrade the agents' containers for every directory",
+)
+@click.option(
+    "--system-packages/--no-system-packages",
+    default=None,
+    help="also apt dist-upgrade the container "
+    "(default: on for templates, off otherwise)",
+)
+@click.pass_obj
+def upgrade(
+    conn: lxd.Lxd,
+    which: tuple[str, ...],
+    templates: bool,
+    for_dir: str | None,
+    all_dirs: bool,
+    system_packages: bool | None,
+) -> None:
+    """Reinstall agents in place, fetching their latest versions.
+
+    By default upgrades the agents' containers for the current directory (or
+    DIR with --for); --all does every directory's, and --template the
+    templates new containers are cloned from. With no AGENT, every agent.
+
+    A stopped container is started for the upgrade and stopped again. An agent
+    running in the container keeps its old version until restarted. In
+    restricted network mode the upgrade goes through the directory's rules,
+    plus the domains the agent's installer needs.
+    """
+    if sum([templates, all_dirs, for_dir is not None]) > 1:
+        raise click.UsageError("--template, --for and --all are exclusive")
+    if templates:
+        _upgrade_templates(conn, which, system_packages is not False)
+        return
+
+    if all_dirs:
+        sessions = list(_all_sessions(conn, which))
+    else:
+        work_dir = _realdir(for_dir)
+        sessions = [
+            (agent, work_dir, container)
+            for agent, _prefix, container in _agent_containers(conn, work_dir)
+            if not which or agent in which
+        ]
+    if not sessions:
+        where = "" if all_dirs else f" for {_realdir(for_dir)}"
+        print(f"No containers to upgrade{where}.", file=sys.stderr)
+        return
+    failed = [
+        container.name
+        for agent, work_dir, container in sessions
+        if not _upgrade_session(conn, container, agent, work_dir, bool(system_packages))
+    ]
+    upgraded = len(sessions) - len(failed)
+    print(f"Done: {upgraded} upgraded, {len(failed)} failed.", file=sys.stderr)
+    if failed:
+        raise click.ClickException(f"upgrade failed for: {', '.join(failed)}")
+
+
+@main.command("upgrade-templates", hidden=True)
+@click.argument("which", nargs=-1, type=AGENT_CHOICE, metavar="[AGENT]...")
+@click.pass_obj
+def upgrade_templates(conn: lxd.Lxd, which: tuple[str, ...]) -> None:
+    """Deprecated: use `aiab upgrade --template`."""
+    print(
+        "Note: 'aiab upgrade-templates' is now 'aiab upgrade --template'.",
+        file=sys.stderr,
+    )
+    _upgrade_templates(conn, which, True)
 
 
 # --------------------------------------------------------------------------

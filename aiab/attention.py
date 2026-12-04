@@ -219,7 +219,7 @@ def install(container: Container, directory: StrPath, key: str, mechanism: str) 
     """Prepare a session container to report its waits, and clear any stale one.
 
     The HOOKS drop-in is written on every run rather than baked into the
-    template: the template is only rebuilt on `aiab upgrade-templates`, and a
+    template: the template is only rebuilt on `aiab upgrade --template`, and a
     session container outlives that, so a template-time install would reach
     existing sessions only after a container was recreated. It is one small
     file, so writing it each time costs a single exec and is always the version

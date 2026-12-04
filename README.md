@@ -32,7 +32,7 @@ aiab env ...                # inject environment variables per directory
 aiab profile ...            # named agent execution variants
 aiab opencode config ...    # per-directory opencode config (e.g. its key)
 aiab monitor                # interactive network + mounts control panel
-aiab upgrade-templates      # apt upgrade + reinstall agents in the templates
+aiab upgrade [AGENT]        # reinstall agents in a dir's containers (or --all, --template)
 aiab list                   # list the containers
 aiab transcript-grep PAT    # find a past session in any directory
 aiab gc                     # remove containers whose directory is gone

@@ -260,7 +260,7 @@ def is_base_container_name(name: str, agent_names: Collection[str]) -> bool:
 def base_names_for_agent(agent: str, instance_names: Collection[str]) -> list[str]:
     """Existing template container names for an agent, default first.
 
-    Used by `aiab upgrade-templates` to find every template an agent has,
+    Used by `aiab upgrade --template` to find every template an agent has,
     whatever release each was built on.
     """
     names = [agent] if agent in instance_names else []

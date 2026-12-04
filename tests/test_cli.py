@@ -970,3 +970,161 @@ def test_mv_rejects_a_destination_whose_parent_is_missing(tmp_path):
     old.mkdir()
     with pytest.raises(click.UsageError, match="not a directory"):
         _mv_moves_on_disk(old, tmp_path / "nope" / "new", after=False)
+
+
+# ---------------------------------------------------------------------------
+# aiab upgrade
+# ---------------------------------------------------------------------------
+
+
+class _UpgradeContainer:
+    """A session container for _upgrade_session: records what was done to it."""
+
+    def __init__(self, name, *, running, masked=False, fail=False):
+        self.name = name
+        self.running = running
+        self.masked = masked
+        self.fail = fail
+        self.cmds = []
+        self.events = []
+
+    def status(self):
+        return "RUNNING" if self.running else "STOPPED"
+
+    def start(self):
+        self.events.append("start")
+        self.running = True
+
+    def stop(self, timeout=None):
+        self.events.append("stop")
+        self.running = False
+
+    def devices(self):
+        return {"eth0": {"type": "none"}} if self.masked else {}
+
+    def mask_profile_devices(self, names):
+        self.masked = True
+
+    def unmask_profile_devices(self, names):
+        self.masked = False
+
+    def remove_device(self, name):
+        return False
+
+    def get_config(self, key):
+        return ""
+
+    def exec(self, cmd, **kwargs):
+        self.cmds.append(cmd)
+        if self.fail and "rhema.rs" in " ".join(cmd):
+            raise subprocess.CalledProcessError(1, cmd)
+
+
+class _UpgradeConn:
+    def profile_nic_names(self):
+        return ["eth0"]
+
+
+def _conn() -> Any:
+    return _UpgradeConn()
+
+
+@pytest.fixture
+def _upgrade_env(monkeypatch, tmp_path):
+    from aiab import lifecycle, netproxy
+
+    monkeypatch.setattr(lifecycle, "LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setattr(netproxy, "PROXY_DIR", tmp_path / "proxy")
+    monkeypatch.setattr(state, "_NET_PATH", tmp_path / "network.json")
+    work = tmp_path / "proj"
+    work.mkdir()
+    # Restricted is the default; the tests that want the proxy say so.
+    state.set_network_mode(work, state.MODE_OPEN)
+    return work
+
+
+def test_upgrade_starts_a_stopped_container_and_stops_it_again(_upgrade_env):
+    from aiab.cli import _upgrade_session
+
+    container: Any = _UpgradeContainer("rhema-proj-abc123", running=False)
+    ok = _upgrade_session(_conn(), container, "rhema", _upgrade_env, False)
+
+    assert ok
+    assert container.events == ["start", "stop"]
+    # Open network: no proxy, so the installer runs as it is.
+    install = agents.get("rhema").upgrade_cmds[0][1]
+    assert container.cmds[-1] == install
+    assert not any("apt-get" in cmd for cmd in container.cmds)
+
+
+def test_upgrade_leaves_a_running_container_running(_upgrade_env):
+    from aiab.cli import _upgrade_session
+
+    container: Any = _UpgradeContainer("rhema-proj-abc123", running=True)
+    assert _upgrade_session(_conn(), container, "rhema", _upgrade_env, False)
+    assert container.events == []
+
+
+def test_upgrade_goes_through_the_upgrade_proxy_when_masked(_upgrade_env, monkeypatch):
+    import contextlib
+
+    from aiab import lifecycle
+    from aiab.cli import _upgrade_session
+
+    state.set_network_mode(_upgrade_env, state.MODE_RESTRICTED)
+    served = []
+
+    @contextlib.contextmanager
+    def fake_proxy(session, work_dir, agent, profile=None):
+        served.append(agent)
+        yield {"HTTPS_PROXY": "http://127.0.0.1:3129"}
+
+    monkeypatch.setattr(lifecycle, "upgrade_proxy", fake_proxy)
+    container: Any = _UpgradeContainer("rhema-proj-abc123", running=False)
+
+    assert _upgrade_session(_conn(), container, "rhema", _upgrade_env, False)
+    # The NIC was masked before the start, as the next run would have it.
+    assert container.masked
+    assert served == ["rhema"]
+    assert container.cmds[-1][:2] == ["env", "HTTPS_PROXY=http://127.0.0.1:3129"]
+
+
+def test_upgrade_failure_is_reported_and_still_stops(_upgrade_env):
+    from aiab.cli import _upgrade_session
+
+    container: Any = _UpgradeContainer("rhema-proj-abc123", running=False, fail=True)
+    assert not _upgrade_session(_conn(), container, "rhema", _upgrade_env, False)
+    assert container.events == ["start", "stop"]
+
+
+def test_all_sessions_finds_each_agents_containers_by_directory(monkeypatch, tmp_path):
+    from aiab.cli import _all_sessions
+
+    live = tmp_path / "live"
+    live.mkdir()
+    gone = tmp_path / "gone"
+    names = {
+        lxd.container_name_for_dir(live, "rhema"): live,
+        lxd.container_name_for_dir(live, "claude"): live,
+        lxd.container_name_for_dir(gone, "rhema"): gone,
+        "rhema": None,  # the template
+    }
+    monkeypatch.setattr(
+        "aiab.cli._session_source_dir",
+        lambda container: names[container.name],
+    )
+
+    class _Conn:
+        def instances(self):
+            return {name: "STOPPED" for name in names}
+
+        def container(self, name):
+            return SimpleContainer(name)
+
+    class SimpleContainer:
+        def __init__(self, name):
+            self.name = name
+
+    conn: Any = _Conn()
+    found = [(agent, d) for agent, d, _c in _all_sessions(conn, ("rhema",))]
+    assert found == [("rhema", live)]
