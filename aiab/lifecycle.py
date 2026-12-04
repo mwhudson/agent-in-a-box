@@ -131,6 +131,17 @@ def ensure_proxy(
     ]
     if profile:
         argv.append(f"--profile={profile}")
+    proc = _spawn_proxy(argv, sock_name, log)
+    (netproxy.PROXY_DIR / f"{session.name}.pid").write_text(f"{proc.pid}\n")
+    print(f"Started filtering proxy (denials logged to {log})", file=sys.stderr)
+    return sock_name
+
+
+def _spawn_proxy(argv: list[str], sock_name: str, log: Path) -> subprocess.Popen:
+    """Start a detached aiab.netproxy and wait until its socket answers.
+
+    Waiting matters because the LXD proxy device needs something to connect to.
+    """
     with log.open("ab") as log_fd:
         proc = subprocess.Popen(
             argv,
@@ -140,19 +151,79 @@ def ensure_proxy(
             start_new_session=True,
             env=helper_env(),
         )
-    (netproxy.PROXY_DIR / f"{session.name}.pid").write_text(f"{proc.pid}\n")
-
-    # Wait for the socket so the LXD proxy device has something to connect to.
     for _ in range(50):
         if proxy_socket_live(sock_name):
-            break
+            return proc
         if proc.poll() is not None:
             raise click.ClickException(f"network proxy failed to start; see {log}")
         time.sleep(0.1)
-    else:
-        raise click.ClickException(f"network proxy did not come up; see {log}")
-    print(f"Started filtering proxy (denials logged to {log})", file=sys.stderr)
-    return sock_name
+    proc.terminate()
+    raise click.ClickException(f"network proxy did not come up; see {log}")
+
+
+# Where the upgrade proxy listens inside the container: next to the session's
+# own, so the two can coexist while an agent is running.
+UPGRADE_PROXY_PORT: int = netproxy.PROXY_PORT + 1
+
+# The LXD device that forwards it, named so a leftover one is recognisable.
+UPGRADE_PROXY_DEVICE: str = "netproxy-upgrade"
+
+
+@contextlib.contextmanager
+def upgrade_proxy(
+    session: lxd.Container,
+    work_dir: Path,
+    agent: str,
+    profile: str | None = None,
+) -> Iterator[dict[str, str]]:
+    """Serve a restricted session container a proxy for `aiab upgrade`.
+
+    A proxy of its own rather than the session's: it also allows the agent's
+    upgrade_domains, and they should not reach an agent that is running in the
+    container meanwhile through the proxy it already uses. That only narrows
+    things, though — the extra port is reachable from inside the container for
+    as long as the upgrade runs. The directory's rules still apply, and denials
+    land in the session's own proxy log, where `aiab monitor` shows them. No
+    --pending-dir: a host nobody has decided about is refused at once rather
+    than parked for the monitor, so an upgrade fails fast instead of hanging.
+
+    Yields the proxy env vars for the upgrade commands; the device and the
+    proxy are gone again on exit.
+    """
+    netproxy.PROXY_DIR.mkdir(parents=True, exist_ok=True)
+    sock_name = proxy_socket_name(f"{session.name}-upgrade")
+    argv = [
+        sys.executable,
+        "-m",
+        "aiab.netproxy",
+        f"--socket={sock_name}",
+        f"--dir={work_dir}",
+        f"--agent={agent}",
+    ]
+    if profile:
+        argv.append(f"--profile={profile}")
+    argv += [f"--allow={d}" for d in agents.get(agent).upgrade_domains]
+    proc = _spawn_proxy(argv, sock_name, netproxy.PROXY_DIR / f"{session.name}.log")
+    try:
+        session.add_proxy_device(
+            UPGRADE_PROXY_DEVICE,
+            listen=f"tcp:127.0.0.1:{UPGRADE_PROXY_PORT}",
+            connect=f"unix:{sock_name}",
+        )
+        try:
+            url = f"http://127.0.0.1:{UPGRADE_PROXY_PORT}"
+            env = {
+                var: url
+                for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+            }
+            env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1"
+            yield env
+        finally:
+            session.remove_device(UPGRADE_PROXY_DEVICE)
+    finally:
+        proc.terminate()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
 
 
 def stop_proxy(container_name: str) -> None:
@@ -263,6 +334,21 @@ def session_in_use(container_name: str) -> bool:
     finally:
         os.close(fd)
     return False
+
+
+@contextlib.contextmanager
+def hold_session_lock(session: lxd.Container) -> Iterator[None]:
+    """Hold a container's session lock shared, as a live `aiab run` does.
+
+    For work that brings a container up without being a session — `aiab
+    upgrade` — so that a stopper armed by an earlier session can't stop the
+    container out from under it. Unlike stop_when_idle() it arms no stopper on
+    the way out: the caller decides whether to stop the container itself.
+    """
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOCK_DIR / session.name).open("w") as lock_fd:
+        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        yield
 
 
 @contextlib.contextmanager

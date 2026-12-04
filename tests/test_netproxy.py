@@ -411,3 +411,18 @@ def test_a_request_through_the_proxy_lands_in_the_usage_file(tmp_path, monkeypat
     assert hosts["deb.example"]["down"] == len(response)
     # The request the proxy rewrote and sent on, counted as it went out.
     assert hosts["deb.example"]["up"] == len(received[0])
+
+
+def test_proxy_extra_domains_join_the_always_allowed(tmp_path):
+    # `aiab upgrade` runs a proxy of its own with the agent's upgrade_domains:
+    # they are always allowed there, but only there.
+    srv = ProxyServer(
+        "\0aiab-test-extra", tmp_path, "rhema", extra_domains=["GitHub.com"]
+    )
+    plain = ProxyServer("\0aiab-test-plain", tmp_path, "rhema")
+    try:
+        assert "github.com" in srv.api_domains
+        assert "github.com" not in plain.api_domains
+    finally:
+        srv.server_close()
+        plain.server_close()

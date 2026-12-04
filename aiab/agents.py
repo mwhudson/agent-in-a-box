@@ -51,7 +51,7 @@ REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 #
 # 'latest' rather than 'stable': the native installer auto-updated, and this
 # keeps that. Package installs don't auto-update, so a version only moves when
-# `aiab upgrade-templates` rebuilds the template.
+# `aiab upgrade` reinstalls it (in the template, or in a directory's container).
 #
 # downloads.claude.ai needs no net rule of its own — claude's api_domains
 # already allow claude.ai and its subdomains.
@@ -143,8 +143,8 @@ class Agent:
     command: str
     # Steps run when building the template container.
     install_cmds: list[Step]
-    # Steps run by `aiab upgrade-templates`. Left empty, it defaults to
-    # install_cmds (filled in by __post_init__).
+    # Steps run by `aiab upgrade`, in a template or a session container. Left
+    # empty, it defaults to install_cmds (filled in by __post_init__).
     upgrade_cmds: list[Step] = field(default_factory=list)
     # Arguments to prepend to the agent command (e.g., permission-skipping flags).
     extra_args: list[str] = field(default_factory=list)
@@ -164,6 +164,11 @@ class Agent:
     # auth, and telemetry endpoints. Always allowed when the directory's
     # network mode is 'restricted' (see aiab.netproxy).
     api_domains: list[str] = field(default_factory=list)
+    # Further domains upgrade_cmds need, beyond api_domains and the baseline:
+    # where the installer fetches from. Allowed only while `aiab upgrade`
+    # upgrades a restricted session container, through a proxy of its own,
+    # so the agent never gets them as a standing rule.
+    upgrade_domains: list[str] = field(default_factory=list)
     # Paths under the container home, relative to it, that stay *shared*
     # between every container for this agent: credentials and user-level
     # config, the things you want to set up once. Everything else in the home
@@ -378,6 +383,8 @@ AGENTS: dict[str, Agent] = {
         # githubcopilot.com is the Copilot API; githubusercontent.com serves
         # auxiliary content.
         api_domains=["github.com", "githubcopilot.com", "githubusercontent.com"],
+        # The upgrade is an `npm install -g`.
+        upgrade_domains=["registry.npmjs.org"],
         # Versioned Copilot config (global instructions + a custom agent).
         # Copilot CLI has no Claude/opencode-style filename-triggered slash
         # commands, so setup-container ships as a custom agent instead
@@ -427,6 +434,10 @@ AGENTS: dict[str, Agent] = {
         # catalogue. It has no default provider — the onboarding wizard asks — so
         # restricted mode needs an `aiab net allow` for whichever one you pick.
         api_domains=["rhema.rs", "models.dev"],
+        # The installer itself comes from get.rhema.rs, but it also fetches gob
+        # and mcp-cli (and jq, where apt has none) from GitHub releases, via
+        # api.github.com and the githubusercontent.com download hosts.
+        upgrade_domains=["github.com", "githubusercontent.com"],
         # ~/.config/rhema holds config.yaml, USER.md, skills/, subagents/, mcp/
         # and secrets.age (the encrypted logins); ~/.local/state/rhema holds only
         # secrets.key, which decrypts them. Both are shared as directories: rhema

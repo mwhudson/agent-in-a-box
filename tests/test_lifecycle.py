@@ -5,6 +5,7 @@
 
 import fcntl
 import os
+
 # The background-session probe also needs no live LXD. Its parsing of the
 # agent's output and conservative handling of failures are pinned below.
 #
@@ -176,3 +177,17 @@ def test_unparseable_output_is_treated_as_not_live():
 def test_exec_error_is_treated_as_not_live():
     container: Any = FakeContainer(exec_error=OSError("no such container"))
     assert lifecycle.has_live_background_session(container, "claude") is False
+
+
+def test_hold_session_lock_reads_as_in_use_and_arms_no_stopper(monkeypatch, tmp_path):
+    # `aiab upgrade` holds the lock like a session, so a pending stopper leaves
+    # the container alone — but decides about stopping it itself afterwards.
+    _lock_dir(monkeypatch, tmp_path)
+    spawned = []
+    monkeypatch.setattr(lifecycle, "spawn_stopper", lambda *a: spawned.append(a))
+    session: Any = SimpleNamespace(name="rhema-proj-abc123")
+
+    with lifecycle.hold_session_lock(session):
+        assert lifecycle.session_in_use(session.name) is True
+    assert lifecycle.session_in_use(session.name) is False
+    assert spawned == []

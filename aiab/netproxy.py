@@ -55,6 +55,7 @@
 # Run as:
 #   python3 -m aiab.netproxy --socket PATH --dir DIR --agent NAME
 #       [--pending-dir DIR] [--profile NAME] [--usage-file PATH]
+#       [--allow DOMAIN]...
 
 from __future__ import annotations
 
@@ -367,6 +368,7 @@ class ProxyServer(socketserver.ThreadingUnixStreamServer):
         pending_dir: Path | None = None,
         profile: str | None = None,
         usage_file: Path | None = None,
+        extra_domains: list[str] | None = None,
     ) -> None:
         self.work_dir = work_dir
         self.agent = agent
@@ -381,6 +383,9 @@ class ProxyServer(socketserver.ThreadingUnixStreamServer):
             entry = profiles.get(profile)
             if entry:
                 defaults = defaults + list(entry.get("allow", []))
+        # Extra always-allowed domains for this proxy alone: `aiab upgrade`
+        # runs one with the agent's upgrade_domains (see aiab.lifecycle).
+        defaults = defaults + list(extra_domains or [])
         self.api_domains = [d.lower() for d in defaults]
         self.pending_dir = pending_dir
         self.usage = _UsageMeter(usage_file)
@@ -686,6 +691,13 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="file to publish per-host byte counters to for 'aiab monitor'",
     )
+    parser.add_argument(
+        "--allow",
+        action="append",
+        default=[],
+        metavar="DOMAIN",
+        help="also always allow DOMAIN (and its subdomains); repeatable",
+    )
     args = parser.parse_args(argv)
 
     # An abstract socket (@name) lives in the network namespace rather than
@@ -711,7 +723,13 @@ def main(argv: list[str] | None = None) -> None:
 
     usage_file = Path(args.usage_file) if args.usage_file else None
     server = ProxyServer(
-        address, Path(args.dir), args.agent, pending_dir, args.profile, usage_file
+        address,
+        Path(args.dir),
+        args.agent,
+        pending_dir,
+        args.profile,
+        usage_file,
+        args.allow,
     )
     if not abstract:
         os.chmod(address, 0o600)
