@@ -22,7 +22,7 @@ never part of the repo.
 - [Versioned Claude config (CLAUDE.md + slash commands)](#versioned-claude-config-claudemd--slash-commands)
 - [Versioned opencode config (AGENTS.md + commands)](#versioned-opencode-config-agentsmd--commands)
 - [Versioned Copilot config (copilot-instructions.md + a custom agent)](#versioned-copilot-config-copilot-instructionsmd--a-custom-agent)
-- [Versioned Rhema Code config (USER.md)](#versioned-rhema-code-config-usermd)
+- [Versioned Rhema Code config (USER.md)](#versioned-rhema-code-config-usermd--a-skill)
 - [Per-directory configuration](#per-directory-configuration)
 
 ## Versioned Claude config (CLAUDE.md + slash commands)
@@ -126,13 +126,14 @@ the Claude/opencode `/setup-container` command, but you reach it by picking
 Claude Code's own persistent memory system, which Copilot CLI has no
 equivalent of.
 
-## Versioned Rhema Code config (USER.md)
+## Versioned Rhema Code config (USER.md + a skill)
 
 The `agent-config/rhema/` directory plays the same role for `aiab run rhema`:
 
 ```
 agent-config/rhema/
-  USER.md  -> mounted at ~/.config/rhema/USER.md  (global instructions)
+  USER.md                  -> mounted at ~/.config/rhema/USER.md                  (global instructions)
+  skills/setup-container/  -> mounted at ~/.config/rhema/skills/setup-container/  (a skill)
 ```
 
 `USER.md` is Rhema Code's equivalent of `CLAUDE.md`/`AGENTS.md`: its contents
@@ -142,8 +143,14 @@ shared `~/.config/rhema/` is safe even though rhema rewrites its other files
 there by renaming temp files over them. A `USER.md` you had written into the
 shared config is hidden by the overlay; move anything you want to keep into
 `agent-config/rhema/USER.md`. Credentials (`secrets.age`, `secrets.key`) are
-not versioned. Neither `setup-container` nor `repo-role` is ported yet;
-`setup-container` could ship as a rhema skill (`~/.config/rhema/skills/`).
+not versioned.
+
+Rhema has no filename-triggered slash commands; its closest equivalent is a
+**skill**, a folder holding a `SKILL.md` whose `description` is the trigger the
+model sees. So `setup-container` ships as a skill carrying the same
+instructions as the Claude/opencode `/setup-container` command, and you reach
+it by asking rhema to set up the container rather than typing a command.
+`repo-role` isn't ported, for the same reason as with Copilot.
 
 ## Profiles and per-directory configuration
 

@@ -443,6 +443,13 @@ AGENTS: dict[str, Agent] = {
                 "agent-config/rhema/USER.md",
                 f"{CONTAINER_HOME}/.config/rhema/USER.md",
             ),
+            # A skill folder in rhema's global skills directory. Seeding the
+            # bundled skills there only writes their own names, so it never
+            # touches this one.
+            (
+                "agent-config/rhema/skills/setup-container",
+                f"{CONTAINER_HOME}/.config/rhema/skills/setup-container",
+            ),
         ),
     ),
 }
