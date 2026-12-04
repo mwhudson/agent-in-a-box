@@ -88,14 +88,21 @@ def _claude_install() -> list[Step]:
 # `job` backend) beside it and, via --install-tools, apt-installs the ripgrep,
 # fd and jq its sessions assume. Re-running it is the upgrade; `rhema update`
 # from inside a session can't write /usr/local/bin, which is as intended.
+#
+# Downloaded to a file and run with stdin from /dev/null, not piped into sh:
+# --install-tools runs `apt-get install` without -y, and its prompt reads the
+# rest of a piped script as its answer, leaving sh to resume mid-line ("sh:
+# 322: Syntax error: Unterminated quoted string"). A file also means a failed
+# or truncated download stops here (set -e) rather than running half a script.
 _RHEMA_INSTALL: list[Step] = [
     (
         "Installing rhema ...",
         [
             "bash",
             "-c",
-            "set -e; curl -fsSL https://get.rhema.rs/code"
-            " | sh -s -- --system --install-tools",
+            "set -e; script=$(mktemp); trap 'rm -f \"$script\"' EXIT; "
+            'curl -fsSL https://get.rhema.rs/code -o "$script"; '
+            'sh "$script" --system --install-tools </dev/null',
         ],
     ),
 ]
