@@ -22,6 +22,7 @@ never part of the repo.
 - [Versioned Claude config (CLAUDE.md + slash commands)](#versioned-claude-config-claudemd--slash-commands)
 - [Versioned opencode config (AGENTS.md + commands)](#versioned-opencode-config-agentsmd--commands)
 - [Versioned Copilot config (copilot-instructions.md + a custom agent)](#versioned-copilot-config-copilot-instructionsmd--a-custom-agent)
+- [Versioned Rhema Code config (USER.md)](#versioned-rhema-code-config-usermd)
 - [Per-directory configuration](#per-directory-configuration)
 
 ## Versioned Claude config (CLAUDE.md + slash commands)
@@ -124,6 +125,25 @@ the Claude/opencode `/setup-container` command, but you reach it by picking
 `repo-role` isn't ported at all — it exists to set per-repo latitude in
 Claude Code's own persistent memory system, which Copilot CLI has no
 equivalent of.
+
+## Versioned Rhema Code config (USER.md)
+
+The `agent-config/rhema/` directory plays the same role for `aiab run rhema`:
+
+```
+agent-config/rhema/
+  USER.md  -> mounted at ~/.config/rhema/USER.md  (global instructions)
+```
+
+`USER.md` is Rhema Code's equivalent of `CLAUDE.md`/`AGENTS.md`: its contents
+are rendered verbatim into every session's system prompt (`rhema system show`
+prints the result). Rhema only reads the file, so overlaying it inside the
+shared `~/.config/rhema/` is safe even though rhema rewrites its other files
+there by renaming temp files over them. A `USER.md` you had written into the
+shared config is hidden by the overlay; move anything you want to keep into
+`agent-config/rhema/USER.md`. Credentials (`secrets.age`, `secrets.key`) are
+not versioned. Neither `setup-container` nor `repo-role` is ported yet;
+`setup-container` could ship as a rhema skill (`~/.config/rhema/skills/`).
 
 ## Profiles and per-directory configuration
 

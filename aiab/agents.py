@@ -435,6 +435,15 @@ AGENTS: dict[str, Agent] = {
         # key rather than a missing one. Saved sessions live in ~/.cache/rhema,
         # which stays per-directory.
         shared_paths=[".config/rhema/", ".local/state/rhema/"],
+        # USER.md is rhema's global instructions, read fresh (never written)
+        # into every session's system prompt, so a single-file overlay inside
+        # the shared .config/rhema/ is safe despite the rename-over writes.
+        overlays=_overlays(
+            (
+                "agent-config/rhema/USER.md",
+                f"{CONTAINER_HOME}/.config/rhema/USER.md",
+            ),
+        ),
     ),
 }
 
