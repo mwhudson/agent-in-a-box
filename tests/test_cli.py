@@ -1052,9 +1052,9 @@ def test_upgrade_starts_a_stopped_container_and_stops_it_again(_upgrade_env):
     assert ok
     assert container.events == ["start", "stop"]
     # Open network: no proxy, so the installer runs as it is.
-    install = agents.get("rhema").upgrade_cmds[0][1]
+    install = agents.get("rhema").upgrade_cmds[-1][1]
     assert container.cmds[-1] == install
-    assert not any("apt-get" in cmd for cmd in container.cmds)
+    assert not any("dist-upgrade" in cmd for cmd in container.cmds)
 
 
 def test_upgrade_leaves_a_running_container_running(_upgrade_env):

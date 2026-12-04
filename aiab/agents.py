@@ -85,9 +85,14 @@ def _claude_install() -> list[Step]:
 # Rhema Code (rhema.rs), experimental. Its installer's --system puts the binary
 # in /usr/local/bin — in the template, like claude's apt package, rather than
 # ~/.local/bin in the shared home. Run as root, it also installs gob (the
-# `job` backend) beside it and, via --install-tools, apt-installs the ripgrep,
-# fd and jq its sessions assume. Re-running it is the upgrade; `rhema update`
-# from inside a session can't write /usr/local/bin, which is as intended.
+# `job` backend) beside it. Re-running it is the upgrade; `rhema update` from
+# inside a session can't write /usr/local/bin, which is as intended.
+#
+# The ripgrep, fd and jq its sessions assume are apt-installed here first,
+# rather than left to its --install-tools: that runs `apt-get install` without
+# -y, so with no one to answer the prompt it aborts and the tools never land.
+# Once they are present the installer finds them and skips its own attempt.
+# Part of the upgrade too, so containers that missed them get them.
 #
 # Downloaded to a file and run with stdin from /dev/null, not piped into sh:
 # --install-tools runs `apt-get install` without -y, and its prompt reads the
@@ -95,6 +100,14 @@ def _claude_install() -> list[Step]:
 # 322: Syntax error: Unterminated quoted string"). A file also means a failed
 # or truncated download stops here (set -e) rather than running half a script.
 _RHEMA_INSTALL: list[Step] = [
+    (
+        "Installing ripgrep, fd and jq ...",
+        [
+            "bash",
+            "-c",
+            "set -e; apt-get update -q; " "apt-get install -y -q ripgrep fd-find jq",
+        ],
+    ),
     (
         "Installing rhema ...",
         [
