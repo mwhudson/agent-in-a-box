@@ -88,24 +88,29 @@ def _claude_install() -> list[Step]:
 # `job` backend) beside it. Re-running it is the upgrade; `rhema update` from
 # inside a session can't write /usr/local/bin, which is as intended.
 #
-# The ripgrep, fd and jq its sessions assume are apt-installed here first,
-# rather than left to its --install-tools: that runs `apt-get install` without
-# -y, so with no one to answer the prompt it aborts and the tools never land.
+# The tools its sessions assume are apt-installed here first (the list in
+# rhema's environment.yaml, minus what apt cannot provide), rather than
+# left to its --install-tools: that runs `apt-get install` without -y, so
+# with no one to answer the prompt it aborts and the tools never land.
 # Once they are present the installer finds them and skips its own attempt.
 # Part of the upgrade too, so containers that missed them get them.
 #
+# Not installed: lightpanda has no Ubuntu package, and chromium is a snap
+# only, so a session's report still lists both as missing.
+#
 # Downloaded to a file and run with stdin from /dev/null, not piped into sh:
-# --install-tools runs `apt-get install` without -y, and its prompt reads the
+# --install-tools may run `apt-get install` without -y, and its prompt reads the
 # rest of a piped script as its answer, leaving sh to resume mid-line ("sh:
 # 322: Syntax error: Unterminated quoted string"). A file also means a failed
 # or truncated download stops here (set -e) rather than running half a script.
 _RHEMA_INSTALL: list[Step] = [
     (
-        "Installing ripgrep, fd and jq ...",
+        "Installing ripgrep, fd, jq, yq and sd ...",
         [
             "bash",
             "-c",
-            "set -e; apt-get update -q; " "apt-get install -y -q ripgrep fd-find jq",
+            "set -e; apt-get update -q; "
+            "apt-get install -y -q ripgrep fd-find jq yq sd",
         ],
     ),
     (
