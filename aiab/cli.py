@@ -36,7 +36,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 
@@ -61,7 +61,7 @@ from . import release
 from . import shellwin
 from . import state
 from . import transcripts
-from . import wsbackend
+from . import workshop
 
 CONFIG_CONTAINER_PATH: str = CONTAINER_HOME  # agent home dir is mounted here
 
@@ -1037,6 +1037,14 @@ def _container_base(container: lxd.Container, agent: str) -> str:
     is_flag=True,
     help="don't wrap the session in tmux with an 'aiab monitor' pane",
 )
+@click.option(
+    "--workshop",
+    "workshop_name",
+    metavar="NAME",
+    default=None,
+    help="run the agent in the project's Canonical Workshop workshop NAME "
+    "instead of an aiab container (experimental)",
+)
 @click.argument("agent_args", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
 def run(
@@ -1050,6 +1058,7 @@ def run(
     no_git_guard: bool,
     shell: bool,
     no_tmux: bool,
+    workshop_name: str | None,
     agent_args: tuple[str, ...],
 ) -> None:
     """Run an agent in a container for a directory.
@@ -1059,6 +1068,21 @@ def run(
     pane below the agent; --no-tmux opts out.
     """
     cfg = agents.get(agent)
+    if workshop_name is not None:
+        _reject_with_workshop(
+            ("--add-mount", bool(add_mount or add_mount_rw)),
+            ("--base", base_release is not None),
+            ("--profile", profile_name is not None),
+        )
+        # does not return
+        _run_in_workshop(
+            agent,
+            workshop_name,
+            _realdir(for_dir),
+            not no_git_guard,
+            shell,
+            agent_args,
+        )
     profile = _resolve_profile(profile_name, agent)
     isolated = bool(profile.get("isolated")) if profile else False
     # An isolated profile forks the agent's identity: its own credential store
@@ -1239,70 +1263,50 @@ def run(
 
 
 # --------------------------------------------------------------------------
-# wrun (experimental: run the agent in a Canonical Workshop workshop)
+# run --workshop (experimental: run the agent in a Canonical Workshop workshop)
 # --------------------------------------------------------------------------
 
 
-@main.command()
-@click.argument("agent", type=AGENT_CHOICE)
-@click.option(
-    "--for",
-    "for_dir",
-    metavar="DIR",
-    type=_DIR,
-    default=None,
-    help="run the agent for DIR (default: current directory)",
-)
-@click.option(
-    "--no-git-guard",
-    "no_git_guard",
-    is_flag=True,
-    help="don't shadow the repo's .git/hooks",
-)
-@click.option(
-    "--shell",
-    is_flag=True,
-    help="open an interactive shell instead of running the agent",
-)
-@click.argument("agent_args", nargs=-1, type=click.UNPROCESSED)
-def wrun(
+def _reject_with_workshop(*options: tuple[str, bool]) -> None:
+    """Refuse the `aiab run` options that the workshop definition owns."""
+    for name, given in options:
+        if given:
+            raise click.UsageError(
+                f"{name} doesn't apply with --workshop: mounts, the base and the "
+                f"SDKs are set in the workshop's definition"
+            )
+
+
+def _run_in_workshop(
     agent: str,
-    for_dir: str | None,
-    no_git_guard: bool,
+    name: str,
+    work_dir: Path,
+    git_guard: bool,
     shell: bool,
     agent_args: tuple[str, ...],
-) -> None:
-    """Run an agent in a Canonical Workshop workshop (experimental).
+) -> NoReturn:
+    """Run the agent in workshop `name` of the project containing work_dir.
 
-    Needs a Workshop with out-of-tree definitions, in-place refresh and
-    `remount --adopt`; set AIAB_WORKSHOP to its `workshop` binary. Uses the
-    directory's recorded mounts, base and limits; see aiab.wsbackend for what
-    is and isn't carried over from `aiab run`.
+    See aiab.workshop: the workshop is the user's, aiab only starts it, points
+    the plugs it cares about at host directories, and runs the agent.
     """
-    cfg = agents.get(agent)
-    work_dir = _realdir(for_dir)
-    base = state.get_base(work_dir)
-    if f"ubuntu@{base}" not in wsbackend.SUPPORTED_BASES:
-        raise click.ClickException(f"Workshop has no ubuntu@{base} base")
-
-    guard = not no_git_guard
-    host_hooks = work_dir / ".git" / "hooks"
-    if guard and host_hooks.is_dir():
-        _reseed_tree(state.git_guard_dir(work_dir) / "hooks", host_hooks)
-
+    command = _agent_command(agents.get(agent), agent_args, shell)
+    ws = workshop.Workshop(name=name, cwd=work_dir)
     try:
-        ws = wsbackend.prepare(agent, work_dir, base, guard)
-    except ValueError as e:
+        sdk = workshop.agent_sdk(agent)
+        info = workshop.bring_up(ws, sdk)
+        wanted = workshop.adoptions(ws, info, agent, sdk, git_guard)
+        host_hooks = info.project / ".git" / "hooks"
+        if git_guard and host_hooks.is_dir():
+            _reseed_tree(state.git_guard_dir(info.project) / "hooks", host_hooks)
+        workshop.adopt_all(ws, wanted)
+    except workshop.WorkshopError as e:
         raise click.ClickException(str(e))
-    except subprocess.CalledProcessError as e:
-        raise click.ClickException(
-            f"{shlex.join(e.cmd)} failed:\n{(e.stderr or '').strip()}"
-        )
 
     argv = ws.exec_argv(
-        _agent_command(cfg, agent_args, shell),
-        state.get_env(work_dir, agent),
-        "/project",
+        command,
+        state.get_env(info.project, agent),
+        workshop.workshop_cwd(info, work_dir),
     )
     os.execvp(argv[0], argv)
 

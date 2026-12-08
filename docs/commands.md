@@ -4,7 +4,6 @@ Run `aiab run`, `aiab remove`, etc. from inside the project directory you want
 the agent to work in (or use `--for DIR` on the commands that accept it).
 
 - [aiab run](#aiab-run)
-- [aiab wrun (experimental)](#aiab-wrun-experimental)
 - [aiab shell](#aiab-shell)
 - [aiab stop](#aiab-stop)
 - [aiab remove](#aiab-remove)
@@ -27,7 +26,7 @@ the agent to work in (or use `--for DIR` on the commands that accept it).
 ## aiab run
 
 ```
-aiab run <agent> [--for DIR] [--add-mount DIR]... [--add-mount-rw DIR]... [--base RELEASE] [--profile NAME] [--no-git-guard] [--shell] [--no-tmux] [-- AGENT_ARGS...]
+aiab run <agent> [--for DIR] [--add-mount DIR]... [--add-mount-rw DIR]... [--base RELEASE] [--profile NAME] [--no-git-guard] [--shell] [--no-tmux] [--workshop NAME] [-- AGENT_ARGS...]
 ```
 
 - `<agent>` — `claude`, `opencode`, `copilot`, or `rhema` (experimental:
@@ -49,6 +48,9 @@ aiab run <agent> [--for DIR] [--add-mount DIR]... [--add-mount-rw DIR]... [--bas
   you can switch to.
 - `--no-tmux` — don't wrap the session in tmux with an `aiab monitor` control
   pane (see [Launching it](#launching-it) under `aiab monitor`).
+- `--workshop NAME` — run the agent in the project's [Canonical
+  Workshop](https://github.com/canonical/workshop) workshop `NAME` instead
+  of an aiab container (experimental; see [below](#running-in-a-workshop)).
 - Anything after `--` is passed straight through to the agent.
 
 `--add-mount` / `--add-mount-rw` mounts are remembered for the directory (see [`aiab
@@ -77,38 +79,40 @@ On first use it prompts for your OpenRouter API key and writes it to
 `~/.local/share/aiab/claude@openrouter/home/.claude/settings.json`. See
 [`aiab profile`](#aiab-profile).
 
-## aiab wrun (experimental)
+### Running in a workshop
 
-```
-aiab wrun AGENT [--for DIR] [--no-git-guard] [--shell] [-- AGENT_ARGS...]
-```
+`aiab run --workshop NAME AGENT` runs the agent in workshop `NAME` of the
+Workshop project containing the directory. aiab is a frontend here: the
+workshop and its definition are yours, created and changed the Workshop way
+(`workshop init`, editing `.workshop/NAME.yaml`, `workshop refresh`), and
+every `workshop` command works on it as usual. aiab never writes the
+definition. It:
 
-A prototype of `aiab run` on top of [Canonical
-Workshop](https://github.com/canonical/workshop) instead of aiab's own LXD
-containers. It needs a Workshop build with three features that aren't
-upstream (the `aiab-features` branch): definitions kept outside the project
-(`--definitions`), refreshes that only add plugs applied in place, and
-`workshop remount --adopt`. Point `AIAB_WORKSHOP` at that build's `workshop`
-binary.
+- launches or starts the workshop if it isn't running;
+- checks the definition has the agent's SDK (`claude` → `claude-code`,
+  `copilot` → `copilot`; other agents aren't supported yet), and if not,
+  says what to add;
+- points Claude's `claude-config` plug at aiab's shared home for the agent,
+  so an existing login is reused (transcripts there are shared between
+  workshops);
+- for the git guard, points a mount plug over `/project/.git/hooks` at its
+  copy of the hooks, and asks you to add the plug if the definition lacks
+  it (`--no-git-guard` skips this). A mount plug can only cover a directory,
+  so `.git/config` isn't guarded;
+- runs the agent with `workshop exec`, in the matching directory under
+  `/project`, with the directory's [`aiab env`](#aiab-env) variables.
 
-Per directory and agent it writes a workshop definition under the
-directory's state dir (nothing goes in the repo), launches or starts the
-workshop, and runs the agent with `workshop exec` in `/project`:
+Each Workshop command aiab runs to change something is printed first, so
+you can see what it did and do it yourself.
 
-- The agent comes from its Workshop SDK: `claude` → `claude-code`,
-  `copilot` → `copilot`. Other agents aren't supported yet.
-- Mounts recorded with `aiab mount` become mount plugs at `/work/<name>`,
-  pointed at the host directory with `remount --adopt`. Adding one applies
-  in place, without rebuilding the workshop.
-- Claude's config plug is pointed at aiab's shared home for the agent, so an
-  existing login is reused. Unlike `aiab run`, transcripts there are shared
-  between directories.
-- The git guard covers `.git/hooks` but not `.git/config`.
-- `aiab limits`, `aiab base` and `aiab env` apply.
+Pointing a plug at an existing directory while the workshop runs needs
+`workshop remount --adopt`, which isn't upstream yet. Set `AIAB_WORKSHOP` to
+a `workshop` binary built from the `aiab-features` branch.
 
-Not carried over: the network allowlist (Workshop can't take the network
-away), `aiab monitor` notifications, clipboard, profiles, and the delayed
-stop.
+`--add-mount`, `--base` and `--profile` don't apply: mounts, the base and
+the SDKs belong in the definition. Not carried over from aiab's own
+containers: the network allowlist, `aiab monitor` notifications and the tmux
+control pane, clipboard, and the delayed stop.
 
 ## aiab shell
 
