@@ -75,8 +75,9 @@ import contextlib
 import io
 import os
 import sys
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,6 +100,7 @@ from . import notify
 from . import profiles
 from . import shellwin
 from . import state
+from . import workshop
 from .lxd import Container, Lxd
 
 # Ports below this threshold are skipped when scanning the container's socket
@@ -692,6 +694,8 @@ class MonitorApp(App[None]):
         self.agent = agent
         self.profile_name = profile_name
         self._lxd: Lxd | None = None
+        # Serializes mounts edits to workshops, which run in worker threads.
+        self._workshop_lock = threading.Lock()
         self.pdir = netwatch.pending_dir(work_dir)
         self.tails = netwatch.log_tails(work_dir)
         # Hosts already decided here whose pending file is still on disk (the
@@ -1191,6 +1195,36 @@ class MonitorApp(App[None]):
         for line in captured.getvalue().splitlines():
             self._write_log(line)
 
+    def _apply_to_workshops(
+        self, describe: str, op: Callable[[workshop.Workshop], None]
+    ) -> None:
+        """Run a mounts edit on the directory's workshops, if it has any.
+
+        These are the workshops `aiab run --workshop` has used here (see
+        aiab.workshop), and an edit there changes the workshop's definition
+        and may refresh it, which takes a while: it runs in a worker thread,
+        one edit at a time, reporting to the log pane.
+        """
+        names = workshop.remembered_workshops(self.work_dir)
+        if not names:
+            return
+
+        def log(message: str) -> None:
+            self.call_from_thread(self._write_log, message)
+
+        def run() -> None:
+            with self._workshop_lock:
+                for name in names:
+                    ws = workshop.Workshop(
+                        name=name, cwd=self.work_dir, quiet=True, say=log
+                    )
+                    try:
+                        op(ws)
+                    except Exception as exc:  # keep the UI alive
+                        log(f"{describe} in workshop {name} failed: {exc}")
+
+        self.run_worker(run, thread=True, group="workshop-mounts")
+
     def _add_mount(self, raw_path: str, readonly: bool) -> None:
         path = Path(raw_path).expanduser()
         try:
@@ -1206,6 +1240,10 @@ class MonitorApp(App[None]):
             f"mount {source}",
             lambda c: c.add_device(source, work_prefix=WORK_PREFIX, readonly=readonly),
         )
+        self._apply_to_workshops(
+            f"mount {source}",
+            lambda ws: workshop.add_mounts(ws, [Path(source)], readonly),
+        )
         self._refresh_mounts()
 
     def _toggle_mode(self, row: MountRow) -> None:
@@ -1217,6 +1255,10 @@ class MonitorApp(App[None]):
                 row.source, work_prefix=WORK_PREFIX, readonly=readonly
             ),
         )
+        self._apply_to_workshops(
+            f"remount {row.source}",
+            lambda ws: workshop.add_mounts(ws, [Path(row.source)], readonly),
+        )
         self._refresh_mounts()
 
     def _remove_mount(self, row: MountRow) -> None:
@@ -1224,6 +1266,10 @@ class MonitorApp(App[None]):
         self._apply_to_containers(
             f"unmount {row.source}",
             lambda c: c.remove_dir_device(row.source),
+        )
+        self._apply_to_workshops(
+            f"unmount {row.source}",
+            lambda ws: workshop.remove_mounts(ws, [Path(row.source)]),
         )
         self._refresh_mounts()
 

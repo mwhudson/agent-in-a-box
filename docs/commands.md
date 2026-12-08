@@ -91,9 +91,10 @@ every `workshop` command works on it as usual. It:
   is one aiab created: it writes a starter definition (the agent's SDK, the
   directory's [`aiab base`](#aiab-base), and the git guard's hooks plug) to
   the directory's aiab state dir, not the directory, and launches it with
-  `workshop launch --definitions`. The path is printed; from then on the
-  definition is yours to edit, and aiab doesn't change it again. To keep the
-  definition in the repo instead, run `workshop init` yourself first;
+  `workshop launch --definitions`. Mounts recorded for the directory (see
+  [`aiab mount`](#aiab-mount--aiab-unmount)) go in too. The path is printed;
+  from then on the definition is yours to edit. To keep the definition in
+  the repo instead, run `workshop init` yourself first;
 - launches or starts the workshop if it isn't running;
 - checks the definition has the agent's SDK (`claude` → `claude-code`,
   `copilot` → `copilot`; other agents aren't supported yet), and if not,
@@ -105,22 +106,43 @@ every `workshop` command works on it as usual. It:
   copy of the hooks, and asks you to add the plug if the definition lacks
   it (`--no-git-guard` skips this). A mount plug can only cover a directory,
   so `.git/config` isn't guarded;
+- points the mount plugs of the directory's recorded mounts at their host
+  directories, and notes any recorded mount the definition doesn't have;
 - runs the agent with `workshop exec`, in the matching directory under
-  `/project`, with the directory's [`aiab env`](#aiab-env) variables.
+  `/project`, with the directory's [`aiab env`](#aiab-env) variables. As
+  with aiab's own containers, the session runs under tmux with an `aiab
+  monitor` pane below it (unless `--no-tmux`).
+
+aiab remembers which workshops it has run agents in for the directory, and
+[`aiab mount` / `aiab unmount`](#aiab-mount--aiab-unmount) and the
+monitor's Mounts tab change those workshops too. Adding a mount adds a
+mount plug to the workshop's definition, on the agent's SDK entry (Workshop
+only allows mount plugs on regular SDKs), and applies it to the running
+workshop with `workshop refresh --in-place`, without rebuilding it. The
+edit keeps the file's comments and layout, and marks the plug with a
+comment. If the definition has other changes that would need a rebuild, the
+in-place refresh fails, the definition is put back, and aiab says so.
+Removing a mount, or changing whether it's read-only, does need a rebuild,
+so aiab only edits the definition and tells you to run `workshop refresh`
+when you're ready to lose what's been done in the workshop since its last
+launch or refresh. Editing definitions needs
+[ruamel.yaml](https://pypi.org/project/ruamel.yaml/)
+(`apt install python3-ruamel.yaml`).
 
 Each Workshop command aiab runs to change something is printed first, so
 you can see what it did and do it yourself.
 
-Two of the Workshop features this uses aren't upstream yet: definitions
-kept outside the project (`--definitions`), and pointing a plug at an
-existing directory while the workshop runs (`workshop remount --adopt`).
-Set `AIAB_WORKSHOP` to a `workshop` binary built from the `aiab-features`
-branch.
+Three of the Workshop features this uses aren't upstream yet: definitions
+kept outside the project (`--definitions`), pointing a plug at an existing
+directory while the workshop runs (`workshop remount --adopt`), and
+applying definition changes without a rebuild (`workshop refresh
+--in-place`). Set `AIAB_WORKSHOP` to a `workshop` binary built from the
+`aiab-features` branch.
 
 `--add-mount`, `--base` and `--profile` don't apply: mounts, the base and
-the SDKs belong in the definition. Not carried over from aiab's own
-containers: the network allowlist, `aiab monitor` notifications and the tmux
-control pane, clipboard, and the delayed stop.
+the SDKs belong in the definition (use `aiab mount` for mounts). Not carried
+over from aiab's own containers: the network allowlist, the monitor's Shell
+button (use `workshop shell`), clipboard, and the delayed stop.
 
 ## aiab shell
 
@@ -354,8 +376,8 @@ refuses while a container is in use, on the same two conditions as
 ## aiab mount / aiab unmount
 
 ```
-aiab mount   [--for DIR] [--ro | --rw] DIR [DIR ...]
-aiab unmount [--for DIR] DIR [DIR ...]
+aiab mount   [--for DIR] [--ro | --rw] [--workshop NAME] DIR [DIR ...]
+aiab unmount [--for DIR] [--workshop NAME] DIR [DIR ...]
 ```
 
 `mount` records each `DIR` as an **extra mount for the project directory** and
@@ -382,6 +404,10 @@ existing containers, so it isn't replayed on the next run.
 - By default both target the current directory; use `--for DIR` to target a
   different project directory.
 - `--ro` / `--rw` — read-only (the default) or read-write (`mount` only).
+- Both also change the Workshop workshops that `aiab run --workshop` has
+  used for the directory, plus `--workshop NAME` if given: see
+  [Running in a workshop](#running-in-a-workshop). In a workshop the mount
+  is at `/work/<basename>` too.
 
 ## aiab net
 

@@ -19,6 +19,10 @@
   session, for the agents' clipboard: copying from an agent, and pasting
   images into one, are done by asking the host's wl-clipboard (see
   `aiab/bridge.py`). Without them both just fail inside the container.
+- Optionally [ruamel.yaml](https://pypi.org/project/ruamel.yaml/)
+  (`apt install python3-ruamel.yaml`), for mounts in Canonical Workshop
+  workshops (`aiab run --workshop`, experimental): it edits workshop
+  definitions while keeping their comments and layout.
 - Optionally `notify-send` (`apt install libnotify-bin`), which lets
   [`aiab monitor`](commands.md#network-tab) raise a parked host as a desktop
   notification with Allow/Deny buttons on it, and say when an agent has been

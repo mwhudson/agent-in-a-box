@@ -3,12 +3,17 @@
 aiab is a frontend here, not a wrapper: the workshop and its definition are
 the user's, written and edited the Workshop way (`workshop init`, the YAML in
 .workshop/, `workshop refresh`), and every Workshop command works on them as
-usual. What aiab adds on top:
+usual. aiab only changes the definition when asked to. What it adds:
 
 - creates the workshop on demand in a directory that isn't a Workshop
   project yet, with a starter definition kept in aiab's state dir rather than
   the directory (Workshop's `--definitions`, not upstream yet); after that
-  the definition is the user's and aiab never changes it;
+  the definition is the user's;
+- `aiab mount`/`aiab unmount` and the monitor's mounts view add and remove
+  mount plugs in the definitions of the workshops `aiab run --workshop` has
+  used for the directory: an edit that keeps the file's comments and layout,
+  said out loud, applied in place (`workshop refresh --in-place`) when that's
+  possible and left for the user to apply when it would rebuild;
 
 - runs the agent, from the agent's Workshop SDK, with the arguments,
   environment and working directory `aiab run` would use;
@@ -17,8 +22,8 @@ usual. What aiab adds on top:
 - keeps the git guard's copy of .git/hooks behind a mount plug that the
   definition puts over /project/.git/hooks.
 
-When something aiab needs is missing from the definition (the agent SDK, the
-hooks plug) it says what to add rather than adding it.
+When something `aiab run` needs is missing from an existing definition (the
+agent SDK, the hooks plug) it says what to add rather than adding it.
 
 Each Workshop command that changes something is echoed to stderr, so it's
 clear what aiab did and how to do it by hand. Pointing a mount plug at an
@@ -29,15 +34,19 @@ AIAB_WORKSHOP to a `workshop` binary that has it.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
+from . import WORK_PREFIX
 from . import lxd
 from . import state
 
@@ -115,9 +124,19 @@ class Info:
 
     project: Path
     sdks: dict[str, list[Mount]] = field(default_factory=dict)
+    # Where the project's definitions are, if not in the project itself.
+    definitions: Path | None = None
 
     def mount(self, sdk: str, plug: str) -> Mount | None:
         return next((m for m in self.sdks.get(sdk, []) if m.plug == plug), None)
+
+    def plug_mount(self, plug: str) -> Mount | None:
+        """The mount of a plug by that name, whichever SDK it's on."""
+        for mounts in self.sdks.values():
+            for m in mounts:
+                if m.plug == plug:
+                    return m
+        return None
 
     def mount_at(self, target: str) -> Mount | None:
         for mounts in self.sdks.values():
@@ -160,6 +179,7 @@ def parse_info(text: str) -> Info:
                 workshop-target:  /home/workshop/.claude
     """
     project: Path | None = None
+    definitions: Path | None = None
     sdks: dict[str, list[Mount]] = {}
     top: str | None = None
     sdk: str | None = None
@@ -190,6 +210,8 @@ def parse_info(text: str) -> Info:
             top, sdk, plug = key, None, None
             if key == "project":
                 project = _host_path(_scalar(value))
+            elif key == "definitions":
+                definitions = _host_path(_scalar(value))
         elif top != "sdks":
             continue
         elif indent == 2:
@@ -208,14 +230,14 @@ def parse_info(text: str) -> Info:
 
     if project is None:
         raise WorkshopError("couldn't find the project in `workshop info` output")
-    return Info(project=project, sdks=sdks)
+    return Info(project=project, sdks=sdks, definitions=definitions)
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
-def _echo(cmd: list[str]) -> None:
-    print(f"+ {shlex.join(cmd)}", file=sys.stderr)
+def _say(message: str) -> None:
+    print(message, file=sys.stderr)
 
 
 @dataclass
@@ -228,7 +250,11 @@ class Workshop:
     binary: str = field(
         default_factory=lambda: os.environ.get(WORKSHOP_ENV, "workshop")
     )
-    echo: Callable[[list[str]], None] = _echo
+    # Where aiab's messages, and the echo of each change, go.
+    say: Callable[[str], None] = _say
+    # Capture the output of changes (for the monitor, which owns the
+    # terminal) rather than letting it through.
+    quiet: bool = False
 
     def _cmd(self, subcommand: str, *args: str) -> list[str]:
         return [self.binary, subcommand, *args]
@@ -249,11 +275,17 @@ class Workshop:
         # Changes are echoed and their output (progress, errors) goes straight
         # to the terminal, as if the user had typed them.
         cmd = self._cmd(subcommand, *args)
-        self.echo(cmd)
+        self.say(f"+ {shlex.join(cmd)}")
         try:
-            self.runner(cmd, cwd=self.cwd, check=True)
-        except subprocess.CalledProcessError:
-            raise WorkshopError(f"{shlex.join(cmd)} failed")
+            if self.quiet:
+                self.runner(
+                    cmd, cwd=self.cwd, check=True, text=True, capture_output=True
+                )
+            else:
+                self.runner(cmd, cwd=self.cwd, check=True)
+        except subprocess.CalledProcessError as e:
+            detail = f": {e.stderr.strip()}" if self.quiet and e.stderr else ""
+            raise WorkshopError(f"{shlex.join(cmd)} failed{detail}")
 
     def status(self) -> str | None:
         """The workshop's status ("Off" if defined but not launched), or None
@@ -276,6 +308,9 @@ class Workshop:
     def start(self) -> None:
         self._change("start", self.name)
 
+    def refresh_in_place(self) -> None:
+        self._change("refresh", "--in-place", self.name)
+
     def adopt(self, mount: Mount, source: Path) -> None:
         self._change(
             "remount", "--adopt", f"{self.name}/{mount.sdk}:{mount.plug}", str(source)
@@ -292,29 +327,43 @@ def definitions_dir(work_dir: Path) -> Path:
     return state.dir_state_dir(work_dir) / "workshop"
 
 
-def starter_definition(name: str, base: str, sdk: AgentSdk, git_hooks: bool) -> str:
+def starter_definition(
+    name: str,
+    base: str,
+    sdk: AgentSdk,
+    git_hooks: bool,
+    mounts: list[state.Mount] | None = None,
+) -> str:
     """The definition aiab writes for a workshop it creates on demand.
 
     aiab writes it once; from then on it's the user's, like one written by
     `workshop init`.
     """
     lines = [
-        "# Created by `aiab run --workshop`. aiab doesn't change this file again:",
-        f"# edit it as you like, then run `workshop refresh {name}` to apply it.",
+        "# Created by `aiab run --workshop`. It's yours to edit: run",
+        f"# `workshop refresh {name}` to apply changes. `aiab mount` adds plugs here.",
         f"name: {name}",
         f"base: ubuntu@{base}",
         "sdks:",
         f"  - name: {sdk.sdk}",
     ]
+    if git_hooks or mounts:
+        lines.append("    plugs:")
     if git_hooks:
         lines += [
-            "    plugs:",
             "      # For aiab's git guard: aiab points this at its own copy of",
             "      # .git/hooks, so hooks installed in the workshop don't run on",
             "      # the host. Leave it out to share the hooks directory.",
             "      git-hooks:",
             "        interface: mount",
             f"        workshop-target: {GIT_HOOKS_TARGET}",
+        ]
+    for m in mounts or []:
+        lines += [
+            f"      {mount_plug_name(m['source'])}:  # aiab mount {m['source']}",
+            "        interface: mount",
+            f"        workshop-target: {json.dumps(mount_target(m['source']))}",
+            f"        read-only: {'true' if m['readonly'] else 'false'}",
         ]
     return "\n".join(lines) + "\n"
 
@@ -337,12 +386,12 @@ def create(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> None:
         )
     git_hooks = git_guard and (ws.cwd / ".git").is_dir()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(starter_definition(ws.name, base, sdk, git_hooks))
-    print(
+    mounts = state.get_mounts(ws.cwd)
+    path.write_text(starter_definition(ws.name, base, sdk, git_hooks, mounts))
+    ws.say(
         f"Created the definition of workshop {ws.name!r} in {path}\n"
         f"(outside {ws.cwd}, so nothing is added to it). It's yours to edit; "
-        f"run `workshop refresh {ws.name}` after changing it.",
-        file=sys.stderr,
+        f"run `workshop refresh {ws.name}` after changing it."
     )
     # --definitions registers the project with its definitions in defs, so
     # every later command finds them on its own.
@@ -400,10 +449,9 @@ def adoptions(
     if sdk.config_plug and sdk.config_dir:
         mount = info.mount(sdk.sdk, sdk.config_plug)
         if mount is None:
-            print(
+            ws.say(
                 f"Warning: the {sdk.sdk} SDK has no {sdk.config_plug!r} plug; "
-                f"the agent won't share aiab's login.",
-                file=sys.stderr,
+                f"the agent won't share aiab's login."
             )
         else:
             result.append((mount, lxd.agent_home_dir(agent) / sdk.config_dir))
@@ -424,6 +472,20 @@ def adoptions(
             )
         result.append((mount, state.git_guard_dir(info.project) / "hooks"))
 
+    for m in state.get_mounts(info.project):
+        source = Path(m["source"])
+        mount = info.plug_mount(mount_plug_name(source))
+        if mount is None:
+            ws.say(
+                f"Note: {source} is recorded as a mount here but isn't in "
+                f"workshop {ws.name!r}; `aiab mount --workshop {ws.name} {source}` "
+                f"adds it."
+            )
+        elif not source.is_dir():
+            ws.say(f"Warning: mount {source} not found; skipping")
+        else:
+            result.append((mount, source))
+
     return result
 
 
@@ -443,3 +505,236 @@ def workshop_cwd(info: Info, cwd: Path) -> str:
     except ValueError:
         return PROJECT_TARGET
     return str(Path(PROJECT_TARGET) / rel) if rel.parts else PROJECT_TARGET
+
+
+# -- the workshops aiab runs agents in, per directory --
+
+
+def _workshops_path(directory: Path) -> Path:
+    return state.dir_state_dir(directory) / "workshops"
+
+
+def remembered_workshops(directory: Path) -> list[str]:
+    """The workshops `aiab run --workshop` has run agents in for a directory,
+    which `aiab mount` and the monitor apply mounts to."""
+    try:
+        return _workshops_path(directory).read_text().split()
+    except FileNotFoundError:
+        return []
+
+
+def remember_workshop(directory: Path, name: str) -> None:
+    names = remembered_workshops(directory)
+    if name not in names:
+        _workshops_path(directory).write_text("".join(f"{n}\n" for n in names + [name]))
+
+
+# -- mounts --
+
+
+def mount_plug_name(source: state.StrPath) -> str:
+    """The plug for a mounted host directory: readable, and unique per path.
+
+    Plug names are lowercase letters, digits and single hyphens, starting
+    with a letter.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", Path(source).name.lower()).strip("-")[:24]
+    digest = hashlib.sha256(str(source).encode()).hexdigest()[:6]
+    return "-".join(p for p in ("work", slug.strip("-"), digest) if p)
+
+
+def mount_target(source: state.StrPath) -> str:
+    """Where a mounted host directory appears in the workshop, as in aiab's
+    own containers."""
+    return f"{WORK_PREFIX}/{Path(source).name}"
+
+
+def definition_path(ws: Workshop, info: Info | None) -> Path:
+    """The file holding the workshop's definition."""
+    dirs = []
+    if info is not None:
+        dirs.append(info.definitions or info.project)
+    dirs += [definitions_dir(ws.cwd), ws.cwd]
+    for d in dirs:
+        for candidate in (
+            d / ".workshop" / f"{ws.name}.yaml",
+            d / "workshop.yaml",
+            d / ".workshop.yaml",
+        ):
+            if candidate.is_file():
+                return candidate
+    raise WorkshopError(f"couldn't find the definition of workshop {ws.name!r}")
+
+
+def _round_trip(path: Path) -> tuple[Any, Any]:
+    """Load a definition for editing, keeping its comments and layout."""
+    try:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.util import load_yaml_guess_indent
+    except ImportError:
+        raise WorkshopError(
+            "editing workshop definitions needs ruamel.yaml "
+            "(apt install python3-ruamel.yaml)"
+        )
+    text = path.read_text()
+    # The guess is of the sequence indent ("  - name" is 4, with the dash
+    # offset by 2); mappings are assumed to indent by what's left.
+    _, sequence, offset = load_yaml_guess_indent(text)
+    if sequence is None or offset is None:
+        sequence, offset = 4, 2
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 4096
+    yaml.indent(mapping=max(sequence - offset, 2), sequence=sequence, offset=offset)
+    return yaml, yaml.load(text)
+
+
+def _dump(yaml: Any, data: Any) -> str:
+    out = io.StringIO()
+    yaml.dump(data, out)
+    return out.getvalue()
+
+
+def _plug_host(data: Any, name: str) -> Any:
+    """The SDK entry aiab grafts mount plugs onto.
+
+    Mount plugs can only belong to regular SDKs (not the system SDK), so this
+    is the agent's SDK, or failing that the first regular SDK.
+    """
+    from ruamel.yaml.comments import CommentedMap
+
+    entries = [e for e in data.get("sdks") or [] if isinstance(e, CommentedMap)]
+    agents = {a.sdk for a in AGENT_SDKS.values()}
+    for entry in entries:
+        if entry.get("name") in agents:
+            return entry
+    for entry in entries:
+        if entry.get("name") not in ("system", "sketch"):
+            return entry
+    raise WorkshopError(
+        f"workshop {name!r} has no SDK that mount plugs can be added to"
+    )
+
+
+def _set_mount_plugs(
+    data: Any, name: str, sources: list[Path], readonly: bool
+) -> tuple[list[str], list[str]]:
+    """Add or update the mount plugs for sources; return (added, changed)."""
+    from ruamel.yaml.comments import CommentedMap
+
+    added, changed = [], []
+    for source in sources:
+        plug = mount_plug_name(source)
+        existing = None
+        for entry in data.get("sdks") or []:
+            plugs = entry.get("plugs") if isinstance(entry, CommentedMap) else None
+            if plugs and plug in plugs:
+                existing = plugs[plug]
+        if existing is not None:
+            if bool(existing.get("read-only", False)) != readonly:
+                existing["read-only"] = readonly
+                changed.append(plug)
+            continue
+        host = _plug_host(data, name)
+        if host.get("plugs") is None:
+            host["plugs"] = CommentedMap()
+        attrs = CommentedMap()
+        attrs["interface"] = "mount"
+        attrs["workshop-target"] = mount_target(source)
+        attrs["read-only"] = readonly
+        host["plugs"][plug] = attrs
+        host["plugs"].yaml_add_eol_comment(f"aiab mount {source}", plug)
+        added.append(plug)
+    return added, changed
+
+
+def _remove_mount_plugs(data: Any, sources: list[Path]) -> list[str]:
+    from ruamel.yaml.comments import CommentedMap
+
+    removed = []
+    for source in sources:
+        plug = mount_plug_name(source)
+        for entry in data.get("sdks") or []:
+            plugs = entry.get("plugs") if isinstance(entry, CommentedMap) else None
+            if plugs and plug in plugs:
+                del plugs[plug]
+                if not plugs:
+                    del entry["plugs"]
+                removed.append(plug)
+    return removed
+
+
+def _rebuild_note(ws: Workshop, path: Path) -> str:
+    return (
+        f"Changed {path}. That needs the workshop rebuilt, which discards "
+        f"changes made in it since it was last launched or refreshed, so it "
+        f"isn't applied yet: run `workshop refresh {ws.name}` when that's OK."
+    )
+
+
+def add_mounts(ws: Workshop, sources: list[Path], readonly: bool) -> None:
+    """Mount host directories in a running workshop, by adding mount plugs
+    to its definition, applying them in place and pointing them at sources.
+
+    Changing the mode of a mount that's already there needs a rebuild, so
+    that's only written to the definition, for the user to apply.
+    """
+    status = ws.status()
+    if status is None:
+        raise WorkshopError(f"this project has no workshop {ws.name!r}")
+    if status == "Off":
+        # Not launched: the definition is all there is, and launching it
+        # applies the plugs (`aiab run` then points them at the sources).
+        path = definition_path(ws, None)
+        yaml, data = _round_trip(path)
+        added, changed = _set_mount_plugs(data, ws.name, sources, readonly)
+        if added or changed:
+            path.write_text(_dump(yaml, data))
+            ws.say(f"Changed {path}; it applies when the workshop is launched.")
+        return
+    if status != "Ready":
+        ws.start()
+    info = ws.info()
+    path = definition_path(ws, info)
+    original = path.read_text()
+    yaml, data = _round_trip(path)
+    added, changed = _set_mount_plugs(data, ws.name, sources, readonly)
+    if added or changed:
+        path.write_text(_dump(yaml, data))
+    if changed:
+        ws.say(_rebuild_note(ws, path))
+        return
+    if added:
+        ws.say(f"Added {', '.join(added)} to {path}")
+        try:
+            ws.refresh_in_place()
+        except WorkshopError as e:
+            path.write_text(original)
+            raise WorkshopError(
+                f"{e}\nThe definition probably has other changes that need a "
+                f"rebuild; {path} is back as it was. Apply those with "
+                f"`workshop refresh {ws.name}`, then mount again."
+            )
+        info = ws.info()
+    wanted = []
+    for source in sources:
+        mount = info.plug_mount(mount_plug_name(source))
+        if mount is None:
+            raise WorkshopError(
+                f"plug {mount_plug_name(source)} isn't in workshop {ws.name!r}"
+            )
+        wanted.append((mount, source))
+    adopt_all(ws, wanted)
+
+
+def remove_mounts(ws: Workshop, sources: list[Path]) -> None:
+    """Take mount plugs out of the definition, for the user to apply."""
+    try:
+        info: Info | None = ws.info()
+    except WorkshopError:
+        info = None
+    path = definition_path(ws, info)
+    yaml, data = _round_trip(path)
+    if _remove_mount_plugs(data, sources):
+        path.write_text(_dump(yaml, data))
+        ws.say(_rebuild_note(ws, path))

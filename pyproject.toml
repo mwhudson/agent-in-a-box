@@ -31,3 +31,9 @@ check_untyped_defs = true
 [[tool.mypy.overrides]]
 module = ["textual", "textual.*"]
 ignore_missing_imports = true
+
+# ruamel.yaml is only needed to edit Workshop definitions (aiab.workshop), and
+# is imported there lazily; keep type checking working without it.
+[[tool.mypy.overrides]]
+module = ["ruamel", "ruamel.*"]
+ignore_missing_imports = true

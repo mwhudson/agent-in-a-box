@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -560,7 +560,7 @@ def _reexec_under_tmux(
 @contextlib.contextmanager
 def _monitor_pane(
     work_dir: Path,
-    container_name: str,
+    container_name: str | None,
     enabled: bool,
     agent: str | None = None,
     profile_name: str | None = None,
@@ -581,7 +581,7 @@ def _monitor_pane(
                 _self_argv0(),
                 "monitor",
                 f"--for={work_dir}",
-                f"--container={container_name}",
+                *([f"--container={container_name}"] if container_name else []),
                 *([f"--agent={agent}"] if agent else []),
                 *([f"--profile={profile_name}"] if profile_name else []),
             ]
@@ -1081,6 +1081,7 @@ def run(
             _realdir(for_dir),
             not no_git_guard,
             shell,
+            no_tmux,
             agent_args,
         )
     profile = _resolve_profile(profile_name, agent)
@@ -1283,18 +1284,28 @@ def _run_in_workshop(
     work_dir: Path,
     git_guard: bool,
     shell: bool,
+    no_tmux: bool,
     agent_args: tuple[str, ...],
 ) -> NoReturn:
     """Run the agent in workshop `name` of the project containing work_dir.
 
     See aiab.workshop: the workshop is the user's, aiab only starts it, points
-    the plugs it cares about at host directories, and runs the agent.
+    the plugs it cares about at host directories, and runs the agent. As
+    with `aiab run`, the session runs under tmux with an `aiab monitor` pane,
+    whose mounts view changes the workshop.
     """
     command = _agent_command(agents.get(agent), agent_args, shell)
+    use_tmux = not no_tmux and _tmux_usable()
+    if use_tmux and "TMUX" not in os.environ:
+        # One tmux group per workshop, as `aiab run` has one per container.
+        group = _tmux_group(lxd.container_name_for_dir(work_dir, f"ws-{name}"))
+        # does not return
+        _reexec_under_tmux(group, agent)
     ws = workshop.Workshop(name=name, cwd=work_dir)
     try:
         sdk = workshop.agent_sdk(agent)
         info = workshop.bring_up(ws, sdk, git_guard)
+        workshop.remember_workshop(info.project, name)
         wanted = workshop.adoptions(ws, info, agent, sdk, git_guard)
         host_hooks = info.project / ".git" / "hooks"
         if git_guard and host_hooks.is_dir():
@@ -1308,7 +1319,11 @@ def _run_in_workshop(
         state.get_env(info.project, agent),
         workshop.workshop_cwd(info, work_dir),
     )
-    os.execvp(argv[0], argv)
+    if not use_tmux:
+        os.execvp(argv[0], argv)
+    with _monitor_pane(info.project, None, enabled=True):
+        rc = subprocess.call(argv)
+    sys.exit(rc)
 
 
 # --------------------------------------------------------------------------
@@ -1864,6 +1879,41 @@ def _agent_containers(
                 yield agent, prefix, container
 
 
+_workshop_option = click.option(
+    "--workshop",
+    "workshop_name",
+    metavar="NAME",
+    default=None,
+    help="also change the project's Canonical Workshop workshop NAME "
+    "(the workshops `aiab run --workshop` used here are changed anyway)",
+)
+
+
+def _for_workshops(
+    target: Path, extra: str | None, op: Callable[[workshop.Workshop], None]
+) -> bool:
+    """Apply op to the directory's workshops: those `aiab run --workshop` has
+    used for it, and `extra`. Return whether there were any.
+
+    A failure in one is reported and the rest still go ahead; the command
+    then fails at the end.
+    """
+    names = workshop.remembered_workshops(target)
+    if extra and extra not in names:
+        names.append(extra)
+    failed = False
+    for name in names:
+        print(f"=== workshop {name} ===", file=sys.stderr)
+        try:
+            op(workshop.Workshop(name=name, cwd=target))
+        except workshop.WorkshopError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            failed = True
+    if failed:
+        raise click.ClickException("changing a workshop failed (see above)")
+    return bool(names)
+
+
 def _apply_recorded_mounts(
     container: lxd.Container, for_dir: Path
 ) -> list[tuple[Path, str, bool]]:
@@ -1905,12 +1955,17 @@ def _apply_recorded_mounts(
     default=True,
     help="mount read-only (the default) or read-write",
 )
+@_workshop_option
 @click.argument("dirs", nargs=-1, required=True, metavar="DIR...", type=_DIR)
 @click.pass_obj
 def mount(
-    conn: lxd.Lxd, for_dir: str | None, readonly: bool, dirs: tuple[str, ...]
+    conn: lxd.Lxd,
+    for_dir: str | None,
+    readonly: bool,
+    workshop_name: str | None,
+    dirs: tuple[str, ...],
 ) -> None:
-    """Mount extra directories into a directory's containers."""
+    """Mount extra directories into a directory's containers and workshops."""
     target = _realdir(for_dir)
     paths = [Path(p).resolve() for p in dirs]
 
@@ -1936,6 +1991,11 @@ def mount(
             # so the agent can't plant host-firing hooks/config in them.
             if not readonly:
                 _guard_mount(container, target, path, container_path)
+    found |= _for_workshops(
+        target,
+        workshop_name,
+        lambda ws: workshop.add_mounts(ws, paths, readonly),
+    )
     if not found:
         print(
             "No containers exist for this directory yet; the mounts are "
@@ -1953,10 +2013,17 @@ def mount(
     default=None,
     help="target the containers for DIR (default: current directory)",
 )
+@_workshop_option
 @click.argument("dirs", nargs=-1, required=True, metavar="DIR...", type=_DIR)
 @click.pass_obj
-def unmount(conn: lxd.Lxd, for_dir: str | None, dirs: tuple[str, ...]) -> None:
-    """Remove extra directory mounts from a directory's containers."""
+def unmount(
+    conn: lxd.Lxd,
+    for_dir: str | None,
+    workshop_name: str | None,
+    dirs: tuple[str, ...],
+) -> None:
+    """Remove extra directory mounts from a directory's containers and
+    workshops."""
     target = _realdir(for_dir)
     paths = [Path(p).resolve() for p in dirs]
 
@@ -1972,6 +2039,7 @@ def unmount(conn: lxd.Lxd, for_dir: str | None, dirs: tuple[str, ...]) -> None:
                 print(f"Unmounted {path}", file=sys.stderr)
             else:
                 print(f"Not mounted: {path}", file=sys.stderr)
+    _for_workshops(target, workshop_name, lambda ws: workshop.remove_mounts(ws, paths))
 
 
 # --------------------------------------------------------------------------
@@ -2780,7 +2848,8 @@ def monitor(
       * Mounts — the directory's recorded extra mounts, each with a
         read-only/read-write toggle and a remove button, plus an input
         (with path completion) to add a new one. Edits are recorded and,
-        on a running session, take effect live;
+        on a running session, take effect live; they also change the
+        definitions of the directory's workshops (`aiab run --workshop`);
       * Ports — shows recorded port forwarding rules for this directory;
       * Limits — shows recorded resource limits for this directory.
 

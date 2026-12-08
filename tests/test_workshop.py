@@ -1,6 +1,7 @@
 # Tests for aiab.workshop and `aiab run --workshop`.
 
 import functools
+import re
 import subprocess
 from pathlib import Path
 
@@ -12,9 +13,13 @@ from aiab import cli, lxd, state, workshop
 
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
-    """Redirect aiab's state and the shared agent homes to a temp dir."""
+    """Redirect all of aiab's state and the shared agent homes to a temp dir."""
+    for attr in dir(state):
+        if attr.startswith("_") and attr.endswith("_PATH"):
+            path = getattr(state, attr)
+            if isinstance(path, Path):
+                monkeypatch.setattr(state, attr, tmp_path / path.name)
     monkeypatch.setattr(state, "_DIRSTATE_DIR", tmp_path / "dirstate")
-    monkeypatch.setattr(state, "_ENV_PATH", tmp_path / "env.json")
     monkeypatch.setattr(lxd, "agent_home_dir", lambda agent: tmp_path / "homes" / agent)
 
 
@@ -29,7 +34,7 @@ INFO_TEMPLATE = """\
 name:      dev
 base:      ubuntu@24.04
 project:   {project}
-status:    {status}
+{definitions}status:    {status}
 runtime:   lxd-container
 notes:     -
 sdks:
@@ -66,10 +71,17 @@ class FakeWorkshop:
         self.calls: list[list[str]] = []
         self.registered = True
         self.name = "dev"
+        # Plugs the definition grafted on, besides git-hooks: plug -> target.
+        self.extra: dict[str, str] = {}
+        self.definitions: Path | None = None
+        self.refresh_fails = False
 
     def info(self) -> str:
         text = INFO_TEMPLATE.format(
             project=self.project,
+            definitions=(
+                f"definitions:  {self.definitions}\n" if self.definitions else ""
+            ),
             status=(self.status or "").lower(),
             config_source=self.sources["claude-config"],
             hooks=(
@@ -78,9 +90,30 @@ class FakeWorkshop:
                 else ""
             ),
         )
+        for plug, target in sorted(self.extra.items()):
+            source = self.sources.get(plug, f"~/.local/share/workshop/x/{plug}")
+            text += (
+                f"      {plug}:\n"
+                f"        host-source:      {source}\n"
+                f"        workshop-target:  {target}\n"
+            )
         if "claude-code" not in self.sdks:
             text = text.split("  claude-code:")[0]
         return text
+
+    def refresh(self) -> None:
+        """Apply the definition's grafted plugs, as an in-place refresh."""
+        from ruamel.yaml import YAML
+
+        assert self.definitions is not None
+        path = self.definitions / ".workshop" / f"{self.name}.yaml"
+        data = YAML().load(path.read_text())
+        self.extra = {
+            plug: attrs["workshop-target"]
+            for entry in data["sdks"]
+            for plug, attrs in (entry.get("plugs") or {}).items()
+            if plug != "git-hooks"
+        }
 
     def __call__(self, cmd, cwd=None, **kwargs):
         sub, args = cmd[1], cmd[2:]
@@ -99,6 +132,13 @@ class FakeWorkshop:
             self.name = args[-1]
             self.registered = True
             self.status = "Ready"
+            if args[0] == "--definitions":
+                self.definitions = Path(args[1])
+                self.refresh()
+        elif sub == "refresh":
+            if self.refresh_fails:
+                raise subprocess.CalledProcessError(1, cmd)
+            self.refresh()
         elif sub == "start":
             self.status = "Ready"
         elif sub == "remount":
@@ -112,7 +152,7 @@ class FakeWorkshop:
 
 def make(fake: FakeWorkshop, cwd: Path) -> workshop.Workshop:
     return workshop.Workshop(
-        name="dev", cwd=cwd, runner=fake, binary="workshop", echo=lambda c: None
+        name="dev", cwd=cwd, runner=fake, binary="workshop", say=lambda m: None
     )
 
 
@@ -287,7 +327,7 @@ def test_run_workshop_execs_agent(project, monkeypatch):
         cli.workshop,
         "Workshop",
         functools.partial(
-            workshop.Workshop, runner=fake, binary="workshop", echo=lambda c: None
+            workshop.Workshop, runner=fake, binary="workshop", say=lambda m: None
         ),
     )
     execs = []
@@ -359,7 +399,7 @@ def test_starter_definition_without_git(project):
     fake.registered, fake.status, fake.hooks_plug = False, None, False
     prepare(make(fake, project))
     text = (workshop.definitions_dir(project) / ".workshop" / "dev.yaml").read_text()
-    assert "plugs" not in text
+    assert "plugs:" not in text
 
 
 def test_adds_workshop_to_project_aiab_created(project):
@@ -387,3 +427,172 @@ def test_unsupported_base_for_new_workshop(project):
     with pytest.raises(workshop.WorkshopError, match="no ubuntu@25.10 base"):
         prepare(make(fake, project))
     assert fake.changes() == []
+
+
+# -- mounts --
+
+
+@pytest.fixture
+def launched(project, tmp_path):
+    """A workshop aiab created for the project, and the definition's path."""
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status = False, None
+    prepare(make(fake, project), git_guard=False)
+    fake.calls.clear()
+    path = workshop.definitions_dir(project) / ".workshop" / "dev.yaml"
+    return fake, path
+
+
+def test_parse_info_definitions(project):
+    fake = FakeWorkshop(project)
+    fake.definitions = Path("/defs")
+    assert workshop.parse_info(fake.info()).definitions == Path("/defs")
+    assert workshop.parse_info(FakeWorkshop(project).info()).definitions is None
+
+
+def test_mount_plug_name():
+    name = workshop.mount_plug_name("/home/me/src/Some_Dir.v2")
+    assert name == workshop.mount_plug_name("/home/me/src/Some_Dir.v2")
+    assert name.startswith("work-some-dir-v2-")
+    assert name != workshop.mount_plug_name("/elsewhere/Some_Dir.v2")
+    assert workshop.mount_plug_name("/x/__").startswith("work-")
+    for n in (name, workshop.mount_plug_name("/x/__")):
+        assert re.fullmatch(r"[a-z](?:-?[a-z0-9])*", n), n
+
+
+def test_add_mount_applies_in_place(launched, tmp_path):
+    fake, path = launched
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    plug = workshop.mount_plug_name(lib)
+
+    workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+
+    assert fake.changes() == [
+        ["refresh", "--in-place", "dev"],
+        ["remount", "--adopt", f"dev/claude-code:{plug}", str(lib)],
+    ]
+    text = path.read_text()
+    assert f"      {plug}:  # aiab mount {lib}\n" in text
+    assert "        workshop-target: /work/lib\n        read-only: true\n" in text
+    assert text.startswith("# Created by `aiab run --workshop`.")
+
+    # Again: nothing to do.
+    fake.calls.clear()
+    workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+    assert fake.changes() == []
+
+
+def test_changing_mount_mode_is_left_to_the_user(launched, tmp_path):
+    fake, path = launched
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+    fake.calls.clear()
+
+    said: list[str] = []
+    ws = make(fake, fake.project)
+    ws.say = said.append
+    workshop.add_mounts(ws, [lib], readonly=False)
+
+    assert fake.changes() == []
+    assert "read-only: false" in path.read_text()
+    assert "run `workshop refresh dev` when that's OK" in said[-1]
+
+
+def test_add_mount_restores_definition_if_it_would_rebuild(launched, tmp_path):
+    fake, path = launched
+    before = path.read_text()
+    fake.refresh_fails = True
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    with pytest.raises(workshop.WorkshopError, match="back as it was"):
+        workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+    assert path.read_text() == before
+    assert [c[0] for c in fake.changes()] == ["refresh"]
+
+
+def test_add_mount_to_workshop_not_launched(launched, tmp_path):
+    fake, path = launched
+    fake.status = "Off"
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+    assert fake.changes() == []
+    assert workshop.mount_plug_name(lib) in path.read_text()
+
+    fake.status = None
+    with pytest.raises(workshop.WorkshopError, match="no workshop 'dev'"):
+        workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+
+
+def test_remove_mount_only_edits(launched, tmp_path):
+    fake, path = launched
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    workshop.add_mounts(make(fake, fake.project), [lib], readonly=True)
+    fake.calls.clear()
+
+    workshop.remove_mounts(make(fake, fake.project), [lib])
+    assert fake.changes() == []
+    assert workshop.mount_plug_name(lib) not in path.read_text()
+
+
+def test_recorded_mounts_go_in_starter_and_are_adopted(project, tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    state.set_mount(project, lib, readonly=True)
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status = False, None
+    prepare(make(fake, project), git_guard=False)
+
+    plug = workshop.mount_plug_name(lib)
+    assert ["remount", "--adopt", f"dev/claude-code:{plug}", str(lib)] in fake.changes()
+
+
+def test_recorded_mount_missing_from_definition_is_noted(project, tmp_path):
+    fake = FakeWorkshop(project)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    state.set_mount(project, lib, readonly=True)
+    said: list[str] = []
+    ws = make(fake, project)
+    ws.say = said.append
+    prepare(ws, git_guard=False)
+    assert any(f"aiab mount --workshop dev {lib}" in m for m in said)
+
+
+def test_remembered_workshops(project):
+    assert workshop.remembered_workshops(project) == []
+    workshop.remember_workshop(project, "dev")
+    workshop.remember_workshop(project, "dev")
+    workshop.remember_workshop(project, "other")
+    assert workshop.remembered_workshops(project) == ["dev", "other"]
+
+
+def test_aiab_mount_changes_remembered_workshops(launched, tmp_path, monkeypatch):
+    fake, path = launched
+    workshop.remember_workshop(fake.project, "dev")
+    monkeypatch.setattr(
+        cli.workshop,
+        "Workshop",
+        functools.partial(
+            workshop.Workshop, runner=fake, binary="workshop", say=lambda m: None
+        ),
+    )
+    monkeypatch.setattr(cli, "_agent_containers", lambda conn, target: [])
+    lib = tmp_path / "lib"
+    lib.mkdir()
+
+    result = CliRunner().invoke(
+        cli.main, ["mount", "--for", str(fake.project), "--rw", str(lib)]
+    )
+    assert result.exit_code == 0, result.output
+    assert workshop.mount_plug_name(lib) in path.read_text()
+    assert state.get_mounts(fake.project) == [{"source": str(lib), "readonly": False}]
+
+    result = CliRunner().invoke(
+        cli.main, ["unmount", "--for", str(fake.project), str(lib)]
+    )
+    assert result.exit_code == 0, result.output
+    assert workshop.mount_plug_name(lib) not in path.read_text()
