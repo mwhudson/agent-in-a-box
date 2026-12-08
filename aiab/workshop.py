@@ -3,7 +3,12 @@
 aiab is a frontend here, not a wrapper: the workshop and its definition are
 the user's, written and edited the Workshop way (`workshop init`, the YAML in
 .workshop/, `workshop refresh`), and every Workshop command works on them as
-usual. aiab never writes the definition. What it adds on top:
+usual. What aiab adds on top:
+
+- creates the workshop on demand in a directory that isn't a Workshop
+  project yet, with a starter definition kept in aiab's state dir rather than
+  the directory (Workshop's `--definitions`, not upstream yet); after that
+  the definition is the user's and aiab never changes it;
 
 - runs the agent, from the agent's Workshop SDK, with the arguments,
   environment and working directory `aiab run` would use;
@@ -48,6 +53,18 @@ GIT_HOOKS_TARGET = "/project/.git/hooks"
 
 class WorkshopError(Exception):
     """Something the user has to fix; the message says what."""
+
+
+class NotAProject(WorkshopError):
+    """The directory isn't in a Workshop project."""
+
+
+# Workshop's error for a directory that isn't in a project (ErrNotProject).
+_NOT_A_PROJECT = "not a project"
+
+# The bases Workshop supports (workshop.SupportedBases, less 20.04, which
+# `workshop init` no longer offers).
+SUPPORTED_BASES = ("22.04", "24.04", "26.04")
 
 
 @dataclass(frozen=True)
@@ -223,7 +240,9 @@ class Workshop:
                 cmd, cwd=self.cwd, check=True, text=True, capture_output=True
             )
         except subprocess.CalledProcessError as e:
-            raise WorkshopError(f"{shlex.join(cmd)} failed: {(e.stderr or '').strip()}")
+            stderr = (e.stderr or "").strip()
+            error = NotAProject if _NOT_A_PROJECT in stderr else WorkshopError
+            raise error(f"{shlex.join(cmd)} failed: {stderr}")
         return r.stdout
 
     def _change(self, subcommand: str, *args: str) -> None:
@@ -248,8 +267,11 @@ class Workshop:
     def info(self) -> Info:
         return parse_info(self._query("info", self.name))
 
-    def launch(self) -> None:
-        self._change("launch", self.name)
+    def launch(self, definitions: Path | None = None) -> None:
+        if definitions is None:
+            self._change("launch", self.name)
+        else:
+            self._change("launch", "--definitions", str(definitions), self.name)
 
     def start(self) -> None:
         self._change("start", self.name)
@@ -264,9 +286,86 @@ class Workshop:
         return self._cmd("exec", "--cwd", cwd, *envargs, self.name, "--", *command)
 
 
-def bring_up(ws: Workshop, sdk: AgentSdk) -> Info:
-    """Make sure the workshop is running and has the agent SDK; return its info."""
-    status = ws.status()
+def definitions_dir(work_dir: Path) -> Path:
+    """Where aiab keeps the definitions of a workshop project it created, so
+    that nothing is written to the directory itself."""
+    return state.dir_state_dir(work_dir) / "workshop"
+
+
+def starter_definition(name: str, base: str, sdk: AgentSdk, git_hooks: bool) -> str:
+    """The definition aiab writes for a workshop it creates on demand.
+
+    aiab writes it once; from then on it's the user's, like one written by
+    `workshop init`.
+    """
+    lines = [
+        "# Created by `aiab run --workshop`. aiab doesn't change this file again:",
+        f"# edit it as you like, then run `workshop refresh {name}` to apply it.",
+        f"name: {name}",
+        f"base: ubuntu@{base}",
+        "sdks:",
+        f"  - name: {sdk.sdk}",
+    ]
+    if git_hooks:
+        lines += [
+            "    plugs:",
+            "      # For aiab's git guard: aiab points this at its own copy of",
+            "      # .git/hooks, so hooks installed in the workshop don't run on",
+            "      # the host. Leave it out to share the hooks directory.",
+            "      git-hooks:",
+            "        interface: mount",
+            f"        workshop-target: {GIT_HOOKS_TARGET}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def create(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> None:
+    """Create workshop ws.name for ws.cwd, with its definition in aiab's
+    state dir, and launch it."""
+    base = state.get_base(ws.cwd)
+    if base not in SUPPORTED_BASES:
+        raise WorkshopError(
+            f"Workshop has no ubuntu@{base} base (this directory's `aiab base`); "
+            f"it supports {', '.join(SUPPORTED_BASES)}"
+        )
+    defs = definitions_dir(ws.cwd)
+    path = defs / ".workshop" / f"{ws.name}.yaml"
+    if path.exists():
+        raise WorkshopError(
+            f"{path} exists, but Workshop doesn't know workshop {ws.name!r}; "
+            f"move it out of the way to have aiab create a new one"
+        )
+    git_hooks = git_guard and (ws.cwd / ".git").is_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(starter_definition(ws.name, base, sdk, git_hooks))
+    print(
+        f"Created the definition of workshop {ws.name!r} in {path}\n"
+        f"(outside {ws.cwd}, so nothing is added to it). It's yours to edit; "
+        f"run `workshop refresh {ws.name}` after changing it.",
+        file=sys.stderr,
+    )
+    # --definitions registers the project with its definitions in defs, so
+    # every later command finds them on its own.
+    ws.launch(definitions=defs)
+
+
+def bring_up(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> Info:
+    """Make sure the workshop exists, is running and has the agent SDK;
+    return its info.
+
+    A workshop is only created on demand where that doesn't mean writing to
+    someone's definitions: when the directory isn't in a Workshop project
+    yet, or is one aiab created.
+    """
+    try:
+        status = ws.status()
+    except NotAProject:
+        create(ws, sdk, git_guard)
+        status = ws.status()
+    else:
+        if status is None and (definitions_dir(ws.cwd) / ".workshop").is_dir():
+            create(ws, sdk, git_guard)
+            status = ws.status()
     if status is None:
         raise WorkshopError(
             f"this project has no workshop {ws.name!r} (see `workshop list`). "

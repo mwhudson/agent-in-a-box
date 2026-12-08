@@ -1294,7 +1294,7 @@ def _run_in_workshop(
     ws = workshop.Workshop(name=name, cwd=work_dir)
     try:
         sdk = workshop.agent_sdk(agent)
-        info = workshop.bring_up(ws, sdk)
+        info = workshop.bring_up(ws, sdk, git_guard)
         wanted = workshop.adoptions(ws, info, agent, sdk, git_guard)
         host_hooks = info.project / ".git" / "hooks"
         if git_guard and host_hooks.is_dir():

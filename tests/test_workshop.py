@@ -64,6 +64,8 @@ class FakeWorkshop:
             "git-hooks": "~/.local/share/workshop/id/x/dev/git-hooks",
         }
         self.calls: list[list[str]] = []
+        self.registered = True
+        self.name = "dev"
 
     def info(self) -> str:
         text = INFO_TEMPLATE.format(
@@ -84,12 +86,18 @@ class FakeWorkshop:
         sub, args = cmd[1], cmd[2:]
         self.calls.append([sub, *args])
         stdout = ""
+        if sub == "list" and not self.registered:
+            raise subprocess.CalledProcessError(
+                1, cmd, stderr="error: not a project (no workshop files found)\n"
+            )
         if sub == "list":
             if self.status is not None:
-                stdout = f"dev     {self.status}  -\n"
+                stdout = f"{self.name}     {self.status}  -\n"
         elif sub == "info":
             stdout = self.info()
         elif sub == "launch":
+            self.name = args[-1]
+            self.registered = True
             self.status = "Ready"
         elif sub == "start":
             self.status = "Ready"
@@ -110,7 +118,7 @@ def make(fake: FakeWorkshop, cwd: Path) -> workshop.Workshop:
 
 def prepare(ws, agent="claude", git_guard=True):
     sdk = workshop.agent_sdk(agent)
-    info = workshop.bring_up(ws, sdk)
+    info = workshop.bring_up(ws, sdk, git_guard)
     workshop.adopt_all(ws, workshop.adoptions(ws, info, agent, sdk, git_guard))
     return info
 
@@ -318,3 +326,64 @@ def test_run_workshop_rejects_definition_options(args):
     result = CliRunner().invoke(cli.main, ["run", "--workshop", "dev", *args, "claude"])
     assert result.exit_code == 2
     assert "doesn't apply with --workshop" in result.output
+
+
+# -- creating a workshop on demand --
+
+
+def test_creates_workshop_outside_a_project(project, tmp_path):
+    (project / ".git").mkdir()
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status = False, None
+    prepare(make(fake, project))
+
+    defs = workshop.definitions_dir(project)
+    assert [c[:3] for c in fake.changes()] == [
+        ["launch", "--definitions", str(defs)],
+        ["remount", "--adopt", "dev/claude-code:claude-config"],
+        ["remount", "--adopt", "dev/claude-code:git-hooks"],
+    ]
+    text = (defs / ".workshop" / "dev.yaml").read_text()
+    assert "name: dev\nbase: ubuntu@26.04\nsdks:\n  - name: claude-code\n" in text
+    assert "workshop-target: /project/.git/hooks" in text
+    assert sorted(p.name for p in project.iterdir()) == [".git", "src"]
+
+    # Next time it's just there.
+    fake.calls.clear()
+    prepare(make(fake, project))
+    assert fake.changes() == []
+
+
+def test_starter_definition_without_git(project):
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status, fake.hooks_plug = False, None, False
+    prepare(make(fake, project))
+    text = (workshop.definitions_dir(project) / ".workshop" / "dev.yaml").read_text()
+    assert "plugs" not in text
+
+
+def test_adds_workshop_to_project_aiab_created(project):
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status = False, None
+    prepare(make(fake, project), git_guard=False)
+
+    other = make(fake, project)
+    other.name = "second"
+    fake.status = None  # the fake only knows one workshop
+    fake.calls.clear()
+    workshop.bring_up(other, workshop.agent_sdk("claude"), False)
+    assert fake.changes()[0][:3] == [
+        "launch",
+        "--definitions",
+        str(workshop.definitions_dir(project)),
+    ]
+    assert (workshop.definitions_dir(project) / ".workshop" / "second.yaml").is_file()
+
+
+def test_unsupported_base_for_new_workshop(project):
+    state.set_base(project, "25.10")
+    fake = FakeWorkshop(project)
+    fake.registered, fake.status = False, None
+    with pytest.raises(workshop.WorkshopError, match="no ubuntu@25.10 base"):
+        prepare(make(fake, project))
+    assert fake.changes() == []

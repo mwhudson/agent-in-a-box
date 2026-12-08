@@ -85,9 +85,15 @@ On first use it prompts for your OpenRouter API key and writes it to
 Workshop project containing the directory. aiab is a frontend here: the
 workshop and its definition are yours, created and changed the Workshop way
 (`workshop init`, editing `.workshop/NAME.yaml`, `workshop refresh`), and
-every `workshop` command works on it as usual. aiab never writes the
-definition. It:
+every `workshop` command works on it as usual. It:
 
+- creates the workshop if the directory isn't in a Workshop project yet, or
+  is one aiab created: it writes a starter definition (the agent's SDK, the
+  directory's [`aiab base`](#aiab-base), and the git guard's hooks plug) to
+  the directory's aiab state dir, not the directory, and launches it with
+  `workshop launch --definitions`. The path is printed; from then on the
+  definition is yours to edit, and aiab doesn't change it again. To keep the
+  definition in the repo instead, run `workshop init` yourself first;
 - launches or starts the workshop if it isn't running;
 - checks the definition has the agent's SDK (`claude` → `claude-code`,
   `copilot` → `copilot`; other agents aren't supported yet), and if not,
@@ -105,9 +111,11 @@ definition. It:
 Each Workshop command aiab runs to change something is printed first, so
 you can see what it did and do it yourself.
 
-Pointing a plug at an existing directory while the workshop runs needs
-`workshop remount --adopt`, which isn't upstream yet. Set `AIAB_WORKSHOP` to
-a `workshop` binary built from the `aiab-features` branch.
+Two of the Workshop features this uses aren't upstream yet: definitions
+kept outside the project (`--definitions`), and pointing a plug at an
+existing directory while the workshop runs (`workshop remount --adopt`).
+Set `AIAB_WORKSHOP` to a `workshop` binary built from the `aiab-features`
+branch.
 
 `--add-mount`, `--base` and `--profile` don't apply: mounts, the base and
 the SDKs belong in the definition. Not carried over from aiab's own
