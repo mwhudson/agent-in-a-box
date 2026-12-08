@@ -14,6 +14,9 @@ usual. aiab only changes the definition when asked to. What it adds:
   used for the directory: an edit that keeps the file's comments and layout,
   said out loud, applied in place (`workshop refresh --in-place`) when that's
   possible and left for the user to apply when it would rebuild;
+- the monitor's Workshop tab shows a workshop's SDKs and plug connections,
+  connects and disconnects plugs, adds and removes SDKs in the definition,
+  and applies the definition (in place, or by a rebuild the user confirms);
 
 - runs the agent, from the agent's Workshop SDK, with the arguments,
   environment and working directory `aiab run` would use;
@@ -70,6 +73,9 @@ class NotAProject(WorkshopError):
 
 # Workshop's error for a directory that isn't in a project (ErrNotProject).
 _NOT_A_PROJECT = "not a project"
+
+# How `workshop refresh --in-place` says the definition needs a rebuild.
+CANNOT_REFRESH_IN_PLACE = "cannot refresh in place"
 
 # The bases Workshop supports (workshop.SupportedBases, less 20.04, which
 # `workshop init` no longer offers).
@@ -144,6 +150,36 @@ class Info:
                 if m.target == target:
                     return m
         return None
+
+
+@dataclass(frozen=True)
+class Connection:
+    """A line of `workshop connections`: a plug, and the slot it's
+    connected to ("" if it isn't), as WORKSHOP/SDK:NAME."""
+
+    interface: str
+    plug: str
+    slot: str
+    notes: str = ""
+
+    @property
+    def connected(self) -> bool:
+        return bool(self.plug and self.slot)
+
+
+def parse_connections(text: str) -> list[Connection]:
+    """Parse `workshop connections --no-headers WORKSHOP` output: columns
+    INTERFACE PLUG SLOT NOTES, none of which can contain spaces, with "-" for
+    nothing."""
+    result = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[:3] == ["INTERFACE", "PLUG", "SLOT"]:
+            continue
+        interface, plug, slot = (_scalar(f) for f in fields[:3])
+        notes = _scalar(fields[3]) if len(fields) > 3 else ""
+        result.append(Connection(interface, plug, slot, notes))
+    return result
 
 
 def _scalar(value: str) -> str:
@@ -310,6 +346,22 @@ class Workshop:
 
     def refresh_in_place(self) -> None:
         self._change("refresh", "--in-place", self.name)
+
+    def refresh(self) -> None:
+        """Apply the definition, rebuilding the workshop if need be."""
+        self._change("refresh", self.name)
+
+    def connections(self) -> list[Connection]:
+        """The workshop's plugs (connected or not) and their connections."""
+        return parse_connections(self._query("connections", "--no-headers", self.name))
+
+    def connect(self, plug: str, interface: str) -> None:
+        """Connect plug (WORKSHOP/SDK:PLUG) to the system slot for its
+        interface, which is where Workshop connects plugs by default."""
+        self._change("connect", plug, f":{interface}")
+
+    def disconnect(self, plug: str, slot: str = "") -> None:
+        self._change("disconnect", plug, *([slot] if slot else []))
 
     def adopt(self, mount: Mount, source: Path) -> None:
         self._change(
@@ -738,3 +790,115 @@ def remove_mounts(ws: Workshop, sources: list[Path]) -> None:
     if _remove_mount_plugs(data, sources):
         path.write_text(_dump(yaml, data))
         ws.say(_rebuild_note(ws, path))
+
+
+# -- the monitor's Workshop tab --
+
+
+@dataclass(frozen=True)
+class SdkEntry:
+    """An SDK of a workshop: in its definition, installed, or both (when
+    they differ, the definition hasn't been applied)."""
+
+    name: str
+    channel: str = ""
+    in_definition: bool = True
+    installed: bool = True
+
+
+def sdk_entries(defined: list[tuple[str, str]], info: Info | None) -> list[SdkEntry]:
+    """The SDKs in the definition, (name, channel) in its order, then any
+    installed SDKs it no longer has. The system SDK is always installed;
+    it's listed only when the definition has an entry for it."""
+    installed = set(info.sdks) if info is not None else set()
+    names = {name for name, _ in defined}
+    entries = [
+        SdkEntry(name, channel, in_definition=True, installed=name in installed)
+        for name, channel in defined
+    ]
+    entries += [
+        SdkEntry(name, in_definition=False, installed=True)
+        for name in sorted(installed - names)
+        if name != "system"
+    ]
+    return entries
+
+
+def defined_sdks(path: Path) -> list[tuple[str, str]]:
+    """(name, channel) of each SDK entry in a definition."""
+    _, data = _round_trip(path)
+    result = []
+    for entry in data.get("sdks") or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            result.append((str(entry["name"]), str(entry.get("channel") or "")))
+    return result
+
+
+def add_sdk(ws: Workshop, path: Path, name: str, channel: str = "") -> None:
+    """Add an SDK entry to the definition, for the user to apply (an SDK
+    can't be added in place)."""
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+
+    yaml, data = _round_trip(path)
+    sdks = data.get("sdks")
+    if sdks is None:
+        sdks = data["sdks"] = CommentedSeq()
+    if any(isinstance(e, dict) and e.get("name") == name for e in sdks):
+        raise WorkshopError(f"workshop {ws.name!r} already has SDK {name!r}")
+    entry = CommentedMap()
+    entry["name"] = name
+    if channel:
+        entry["channel"] = channel
+    sdks.append(entry)
+    path.write_text(_dump(yaml, data))
+    ws.say(f"Added SDK {name} to {path}; Rebuild installs it.")
+
+
+def remove_sdk(ws: Workshop, path: Path, name: str) -> None:
+    """Take an SDK entry, and its plugs, out of the definition, for the user
+    to apply."""
+    yaml, data = _round_trip(path)
+    sdks = data.get("sdks") or []
+    for i, entry in enumerate(sdks):
+        if isinstance(entry, dict) and entry.get("name") == name:
+            del sdks[i]
+            break
+    else:
+        raise WorkshopError(f"{path} has no SDK {name!r}")
+    if not sdks:
+        del data["sdks"]
+    path.write_text(_dump(yaml, data))
+    ws.say(f"Removed SDK {name} from {path}; Rebuild removes it.")
+
+
+def _keeping_sources(ws: Workshop, apply: Callable[[], None]) -> None:
+    """Apply the definition, then point every mount plug that survived at
+    the host directory it had before, should applying have reset it.
+
+    Definitions don't hold host directories (see `workshop remount`), so
+    those are only in the workshop: the ones aiab adopted (agent config,
+    git hooks, `aiab mount`) and any the user did by hand.
+    """
+    before = {
+        (m.sdk, m.plug): m.host_source
+        for mounts in ws.info().sdks.values()
+        for m in mounts
+    }
+    apply()
+    wanted = []
+    for mounts in ws.info().sdks.values():
+        for m in mounts:
+            source = before.get((m.sdk, m.plug))
+            if source is not None and source != m.host_source and source.is_dir():
+                wanted.append((m, source))
+    adopt_all(ws, wanted)
+
+
+def apply_in_place(ws: Workshop) -> None:
+    """Apply the definition without a rebuild, or fail saying it needs one."""
+    _keeping_sources(ws, ws.refresh_in_place)
+
+
+def rebuild(ws: Workshop) -> None:
+    """Apply the definition, rebuilding the workshop if need be."""
+    _keeping_sources(ws, ws.refresh)

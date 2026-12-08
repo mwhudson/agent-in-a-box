@@ -129,6 +129,10 @@ launch or refresh. Editing definitions needs
 [ruamel.yaml](https://pypi.org/project/ruamel.yaml/)
 (`apt install python3-ruamel.yaml`).
 
+The monitor's [Workshop tab](#workshop-tab) shows the workshop's SDKs and
+plugs, connects and disconnects plugs, adds and removes SDKs, and applies
+the definition.
+
 Each Workshop command aiab runs to change something is printed first, so
 you can see what it did and do it yourself.
 
@@ -732,13 +736,14 @@ to [`aiab net allow`](#aiab-net) a new provider's API domain.
 ## aiab monitor
 
 ```
-aiab monitor [--for DIR]
+aiab monitor [--for DIR] [--workshop NAME]
 ```
 
 `aiab monitor` is the session control panel: a single pane with five tabs,
 selected from the **Network** / **Domains** / **Mounts** / **Ports** /
 **Limits** buttons in the header (or the `1`–`5` keys; `m`, `p`, and `l` also
-jump to Mounts, Ports, and Limits). One header button is not a tab: see
+jump to Mounts, Ports, and Limits), and a sixth, **Workshop** (`6` or `w`),
+for a directory with workshops. One header button is not a tab: see
 [The Shell button](#the-shell-button).
 
 ### Network tab
@@ -933,6 +938,41 @@ The limits tab shows the directory's CPU and memory limits, each editable inline
 with a **Set** button. Changes are saved to the same record as
 [`aiab limits`](#aiab-limits) and take effect on the next `aiab run` for the
 directory.
+
+### Workshop tab
+
+Shown when the directory has workshops: ones
+[`aiab run --workshop`](#running-in-a-workshop) has run agents in, and the
+one named with `--workshop` (which `aiab run --workshop` passes to its
+pane). It shows one workshop at a time; with more than one, the name at the
+left cycles through them. Below it:
+
+- the SDKs, as the definition lists them, flagged when the definition and
+  the workshop differ: *not installed yet* (added to the definition, not
+  applied) or *removed from the definition* (still installed). **×** takes
+  an SDK out of the definition, and the input at the bottom adds one (`NAME`
+  or `NAME CHANNEL`). Both only edit the definition, keeping its comments
+  and layout;
+- each plug and the slot it's connected to. **Disconnect** and **Connect**
+  act on the workshop at once (`workshop disconnect`, and `workshop connect`
+  to the system slot for the plug's interface). Workshop keeps these across
+  refreshes. Connecting to any other slot is a job for `workshop connect`.
+
+**Apply** applies the definition with `workshop refresh --in-place`, which
+works when it only adds plugs or slots (or changes `cpus` or `memory`) and
+otherwise fails, saying so. **Rebuild** applies it with `workshop refresh`,
+which rebuilds the workshop when it needs to, discarding what's been done
+inside it since it was last launched or refreshed and stopping what's
+running in it, the agent included. So it takes a second press, within five
+seconds, to go ahead. After either, mount plugs that came back pointing
+somewhere else are pointed at the host directories they had before (the
+agent's config, the git hooks, `aiab mount`s, and any you adopted
+yourself), since definitions don't record them.
+
+**Edit** opens the definition in `$VISUAL` or `$EDITOR` in a new tmux
+window; **↻** re-reads the workshop, after you've changed it some other
+way. The Workshop commands each button runs are printed in the Network
+tab's log, along with what they said.
 
 ### The Shell button
 

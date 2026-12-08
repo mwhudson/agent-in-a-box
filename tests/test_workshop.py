@@ -1,5 +1,6 @@
 # Tests for aiab.workshop and `aiab run --workshop`.
 
+import asyncio
 import functools
 import re
 import subprocess
@@ -75,6 +76,18 @@ class FakeWorkshop:
         self.extra: dict[str, str] = {}
         self.definitions: Path | None = None
         self.refresh_fails = False
+        # Plugs (WORKSHOP/SDK:PLUG) that have been disconnected.
+        self.disconnected: set[str] = set()
+
+    def connections(self) -> str:
+        plugs = ["claude-config"] + (["git-hooks"] if self.hooks_plug else [])
+        plugs += sorted(self.extra)
+        lines = []
+        for plug in plugs:
+            ref = f"{self.name}/claude-code:{plug}"
+            slot = "-" if ref in self.disconnected else f"{self.name}/system:mount"
+            lines.append(f"mount      {ref}  {slot}  -")
+        return "\n".join(lines) + "\n"
 
     def info(self) -> str:
         text = INFO_TEMPLATE.format(
@@ -135,9 +148,21 @@ class FakeWorkshop:
             if args[0] == "--definitions":
                 self.definitions = Path(args[1])
                 self.refresh()
+        elif sub == "connections":
+            stdout = self.connections()
+        elif sub == "connect":
+            self.disconnected.discard(args[0])
+        elif sub == "disconnect":
+            self.disconnected.add(args[0])
         elif sub == "refresh":
             if self.refresh_fails:
-                raise subprocess.CalledProcessError(1, cmd)
+                raise subprocess.CalledProcessError(
+                    1, cmd, stderr="error: cannot refresh in place, ...\n"
+                )
+            if "--in-place" not in args:
+                # A rebuild: the plugs come back at Workshop's own sources.
+                for plug in self.sources:
+                    self.sources[plug] = f"~/.local/share/workshop/x/rebuilt/{plug}"
             self.refresh()
         elif sub == "start":
             self.status = "Ready"
@@ -147,7 +172,7 @@ class FakeWorkshop:
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
     def changes(self):
-        return [c for c in self.calls if c[0] not in ("list", "info")]
+        return [c for c in self.calls if c[0] not in ("list", "info", "connections")]
 
 
 def make(fake: FakeWorkshop, cwd: Path) -> workshop.Workshop:
@@ -596,3 +621,188 @@ def test_aiab_mount_changes_remembered_workshops(launched, tmp_path, monkeypatch
     )
     assert result.exit_code == 0, result.output
     assert workshop.mount_plug_name(lib) not in path.read_text()
+
+
+# -- the monitor's Workshop tab --
+
+
+def test_parse_connections():
+    text = (
+        "mount  dev/go:cache  dev/system:mount  manual\n"
+        "mount  dev/go:other  -  -\n"
+        "x11    -             dev/system:x11  -\n"
+    )
+    assert workshop.parse_connections(text) == [
+        workshop.Connection("mount", "dev/go:cache", "dev/system:mount", "manual"),
+        workshop.Connection("mount", "dev/go:other", ""),
+        workshop.Connection("x11", "", "dev/system:x11"),
+    ]
+    assert [c.connected for c in workshop.parse_connections(text)] == [
+        True,
+        False,
+        False,
+    ]
+
+
+def test_sdk_entries_show_what_isnt_applied(project):
+    info = workshop.parse_info(FakeWorkshop(project).info())
+    entries = workshop.sdk_entries([("claude-code", ""), ("go", "1.22/stable")], info)
+    assert entries == [
+        workshop.SdkEntry("claude-code"),
+        workshop.SdkEntry("go", "1.22/stable", installed=False),
+    ]
+    entries = workshop.sdk_entries([], info)
+    assert entries == [workshop.SdkEntry("claude-code", in_definition=False)]
+
+
+DEFINITION = """\
+# My workshop.
+name: dev
+base: ubuntu@24.04
+sdks:
+    -   name: claude-code  # the agent
+        channel: latest/stable
+"""
+
+
+def test_add_and_remove_sdk_keep_the_rest(project):
+    path = project / "workshop.yaml"
+    path.write_text(DEFINITION)
+    said: list[str] = []
+    ws = workshop.Workshop(name="dev", cwd=project, say=said.append)
+
+    workshop.add_sdk(ws, path, "go", "1.22/stable")
+    assert path.read_text() == DEFINITION + (
+        "    -   name: go\n        channel: 1.22/stable\n"
+    )
+    assert workshop.defined_sdks(path) == [
+        ("claude-code", "latest/stable"),
+        ("go", "1.22/stable"),
+    ]
+    with pytest.raises(workshop.WorkshopError, match="already has SDK 'go'"):
+        workshop.add_sdk(ws, path, "go")
+
+    workshop.remove_sdk(ws, path, "go")
+    assert path.read_text() == DEFINITION
+    assert "Rebuild removes it" in said[-1]
+    with pytest.raises(workshop.WorkshopError, match="no SDK 'go'"):
+        workshop.remove_sdk(ws, path, "go")
+
+
+def test_rebuild_points_plugs_back_at_their_sources(project):
+    (project / ".git" / "hooks").mkdir(parents=True)
+    fake = FakeWorkshop(project, status=None)
+    fake.registered = False
+    ws = make(fake, project)
+    prepare(ws)
+    before = workshop.parse_info(fake.info())
+    fake.calls.clear()
+
+    workshop.rebuild(ws)
+
+    assert fake.changes()[0] == ["refresh", "dev"]
+    assert {c[2] for c in fake.changes()[1:]} == {
+        "dev/claude-code:claude-config",
+        "dev/claude-code:git-hooks",
+    }
+    assert workshop.parse_info(fake.info()).sdks == before.sdks
+
+
+def _monitor(project, monkeypatch, fake):
+    monitor_tui = pytest.importorskip("aiab.monitor_tui")
+    from aiab import netproxy, netwatch
+
+    monkeypatch.setattr(netwatch, "_PENDING_BASE", project.parent / "pending")
+    monkeypatch.setattr(netproxy, "PROXY_DIR", project.parent / "proxy")
+    monkeypatch.setattr(
+        monitor_tui.workshop,
+        "Workshop",
+        functools.partial(workshop.Workshop, runner=fake, binary="workshop"),
+    )
+    app = monitor_tui.MonitorApp(project, workshop_name="dev")
+    app._containers = lambda: []
+    return monitor_tui, app
+
+
+async def _settle(app, pilot):
+    for _ in range(3):
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+
+def test_monitor_has_no_workshop_tab_without_workshops(project, monkeypatch):
+    monitor_tui, _ = _monitor(project, monkeypatch, FakeWorkshop(project))
+    app = monitor_tui.MonitorApp(project)
+
+    async def scenario():
+        async with app.run_test():
+            assert app.query_one("#tab-workshop").display is False
+
+    asyncio.run(scenario())
+
+
+def test_monitor_workshop_tab(project, monkeypatch):
+    fake = FakeWorkshop(project, status=None)
+    fake.registered = False
+    prepare(make(fake, project))
+    monitor_tui, app = _monitor(project, monkeypatch, fake)
+
+    def shown():
+        return [str(w.render()) for w in app.query("#ws-list .ws-label").results()]
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            assert app.query_one("#tab-workshop").display is True
+            await pilot.press("w")
+            await _settle(app, pilot)
+            assert shown() == [
+                "sdk claude-code",
+                "mount claude-code:claude-config → system:mount",
+                "mount claude-code:git-hooks → system:mount",
+            ]
+
+            # Disconnecting acts at once, and the row then offers Connect.
+            await pilot.click("WsPlugRow .ws-disconnect")
+            await _settle(app, pilot)
+            assert fake.changes()[-1] == [
+                "disconnect",
+                "dev/claude-code:claude-config",
+                "dev/system:mount",
+            ]
+            await pilot.click("WsPlugRow .ws-connect")
+            await _settle(app, pilot)
+            assert fake.changes()[-1] == [
+                "connect",
+                "dev/claude-code:claude-config",
+                ":mount",
+            ]
+
+            # Adding an SDK only edits the definition.
+            inp = app.query_one("#ws-add-sdk", monitor_tui.Input)
+            inp.focus()
+            inp.value = "go 1.22/stable"
+            await pilot.press("enter")
+            await _settle(app, pilot)
+            assert shown()[1] == "sdk go (1.22/stable) · not installed yet"
+            assert fake.changes()[-1][0] == "connect"
+
+            # Apply can't add it in place; Rebuild takes two presses.
+            fake.refresh_fails = True
+            await pilot.click("#ws-apply")
+            await _settle(app, pilot)
+            message = str(app.query_one("#ws-message").render())
+            assert "Rebuild applies it" in message
+            fake.refresh_fails = False
+            await pilot.click("#ws-rebuild")
+            await _settle(app, pilot)
+            assert fake.changes()[-1][:2] == ["refresh", "--in-place"]
+            assert str(app.query_one("#ws-rebuild", monitor_tui.Button).label) == (
+                "Sure?"
+            )
+            # (A button ignores clicks while it shows the last one, 0.2s.)
+            await pilot.pause(0.3)
+            await pilot.click("#ws-rebuild")
+            await _settle(app, pilot)
+            assert ["refresh", "dev"] in fake.changes()
+
+    asyncio.run(scenario())

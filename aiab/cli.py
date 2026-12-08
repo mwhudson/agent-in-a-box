@@ -564,6 +564,7 @@ def _monitor_pane(
     enabled: bool,
     agent: str | None = None,
     profile_name: str | None = None,
+    workshop_name: str | None = None,
 ) -> Iterator[None]:
     """Show `aiab monitor` in a tmux pane below us for the duration.
 
@@ -584,6 +585,7 @@ def _monitor_pane(
                 *([f"--container={container_name}"] if container_name else []),
                 *([f"--agent={agent}"] if agent else []),
                 *([f"--profile={profile_name}"] if profile_name else []),
+                *([f"--workshop={workshop_name}"] if workshop_name else []),
             ]
         )
         r = subprocess.run(
@@ -1321,7 +1323,7 @@ def _run_in_workshop(
     )
     if not use_tmux:
         os.execvp(argv[0], argv)
-    with _monitor_pane(info.project, None, enabled=True):
+    with _monitor_pane(info.project, None, enabled=True, workshop_name=name):
         rc = subprocess.call(argv)
     sys.exit(rc)
 
@@ -2828,16 +2830,24 @@ _monitor_profile_option = click.option(
 @_container_option
 @_monitor_agent_option
 @_monitor_profile_option
+@click.option(
+    "--workshop",
+    "workshop_name",
+    metavar="NAME",
+    default=None,
+    help="Show workshop NAME on the Workshop tab first.",
+)
 def monitor(
     for_dir: str | None,
     container_name: str | None,
     agent: str | None,
     profile_name: str | None,
+    workshop_name: str | None,
 ) -> None:
     """Open the interactive session control panel for a directory.
 
-    Five tabs in one pane (switch with header buttons or hotkeys 1-5;
-    `m`, `p`, and `l` also jump to Mounts, Ports, and Limits):
+    Up to six tabs in one pane (switch with header buttons or hotkeys 1-6;
+    `m`, `p`, `l` and `w` also jump to Mounts, Ports, Limits and Workshop):
 
     \b
       * Network — tails the filtering-proxy logs for this directory's
@@ -2851,7 +2861,13 @@ def monitor(
         on a running session, take effect live; they also change the
         definitions of the directory's workshops (`aiab run --workshop`);
       * Ports — shows recorded port forwarding rules for this directory;
-      * Limits — shows recorded resource limits for this directory.
+      * Limits — shows recorded resource limits for this directory;
+      * Workshop — when the directory has workshops (`aiab run
+        --workshop`): a workshop's SDKs and plugs. Connect and Disconnect
+        act at once; adding or removing an SDK edits the definition, which
+        Apply applies in place (`workshop refresh --in-place`) and Rebuild,
+        pressed twice, applies with a rebuild. Edit opens the definition in
+        $EDITOR in a tmux window.
 
     Each prompt is a row of clickable buttons. `aiab run` opens this in a tmux
     pane automatically; it also works standalone in any terminal. In the pane
@@ -2864,7 +2880,9 @@ def monitor(
     from . import monitor_tui
 
     sys.exit(
-        monitor_tui.monitor(_realdir(for_dir), container_name, agent, profile_name)
+        monitor_tui.monitor(
+            _realdir(for_dir), container_name, agent, profile_name, workshop_name
+        )
     )
 
 

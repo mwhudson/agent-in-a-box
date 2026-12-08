@@ -40,7 +40,17 @@
 #     _PORT_SETTLE seconds (so a test suite's short-lived ports go unremarked);
 #   * Limits: the directory's CPU and memory limits, each editable inline with
 #     a Set button. Changes are saved to aiab.state and take effect on the next
-#     `aiab run` for the directory.
+#     `aiab run` for the directory;
+#   * Workshop: only when the directory has workshops (`aiab run --workshop`).
+#     One workshop at a time (the name button cycles through them): its SDKs,
+#     as the definition has them and as installed, and its plugs with what
+#     they're connected to. Connect and Disconnect act on the workshop at once
+#     (`workshop connect`/`disconnect`); adding or removing an SDK edits the
+#     definition, which Apply applies in place when it can and Rebuild (pressed
+#     twice, since a rebuild discards what was done inside the workshop)
+#     applies regardless. Edit opens the definition in $EDITOR in a tmux
+#     window. The Workshop CLI calls run in worker threads, so a slow refresh
+#     doesn't freeze the pane, and each one is echoed to the log.
 #
 # The header also carries one button that isn't a tab: Shell (or Shift-S)
 # opens, or switches to, a tmux window holding a shell in the session
@@ -74,6 +84,8 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -118,7 +130,10 @@ _EXCLUDED_PORTS: frozenset[int] = frozenset({netproxy.PROXY_PORT})
 # one that has been up this long is more likely a server you meant to start.
 _PORT_SETTLE = 2.0
 
-_VIEWS = ("network", "domains", "mounts", "ports", "limits")
+_VIEWS = ("network", "domains", "mounts", "ports", "limits", "workshop")
+
+# How long the Rebuild button waits for its second press.
+_REBUILD_CONFIRM = 5.0
 
 # How often the proxies' byte counters are re-read. Slower than the main
 # poll: it is one file per container the directory could be running, and
@@ -310,6 +325,52 @@ class MountRow(Horizontal):
         yield Static(self.source, classes="mount-path")
         yield Button("ro" if self.readonly else "rw", name="mode", classes="mode")
         yield Button("×", name="remove", classes="remove")
+
+
+class WsSdkRow(Horizontal):
+    """One SDK of the workshop shown on the Workshop tab, with a remove
+    button when the definition has it."""
+
+    def __init__(self, entry: workshop.SdkEntry) -> None:
+        super().__init__()
+        self.entry = entry
+
+    def compose(self) -> ComposeResult:
+        e = self.entry
+        text = f"sdk {e.name}"
+        if e.channel:
+            text += f" ({e.channel})"
+        if not e.installed:
+            text += " · not installed yet"
+        elif not e.in_definition:
+            text += " · removed from the definition"
+        yield Static(text, classes="ws-label")
+        if e.in_definition:
+            yield Button("×", name="remove", classes="remove")
+
+
+class WsPlugRow(Horizontal):
+    """One plug of the workshop: what it's connected to, and a button to
+    connect or disconnect it."""
+
+    def __init__(self, connection: workshop.Connection, name: str) -> None:
+        super().__init__()
+        self.connection = connection
+        self.workshop_name = name
+
+    def _short(self, endpoint: str) -> str:
+        return endpoint.removeprefix(f"{self.workshop_name}/") or "-"
+
+    def compose(self) -> ComposeResult:
+        c = self.connection
+        text = f"{c.interface} {self._short(c.plug)} → {self._short(c.slot)}"
+        if c.notes:
+            text += f" ({c.notes})"
+        yield Static(text, classes="ws-label")
+        if c.connected:
+            yield Button("Disconnect", name="disconnect", classes="ws-disconnect")
+        else:
+            yield Button("Connect", name="connect", classes="ws-connect")
 
 
 class PortPendingRow(Horizontal):
@@ -651,6 +712,73 @@ class MonitorApp(App[None]):
         margin: 0 1 0 0;
         background: $success-darken-2;
     }
+    #workshop {
+        height: 1fr;
+    }
+    #ws-bar {
+        height: 1;
+    }
+    #ws-bar Button {
+        height: 1;
+        min-width: 5;
+        border: none;
+        margin: 0 1 0 0;
+        background: $panel-lighten-2;
+    }
+    #ws-rebuild.armed {
+        background: $error;
+        text-style: bold;
+    }
+    #ws-state {
+        width: 1fr;
+        height: 1;
+        padding: 0 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    #ws-list {
+        height: 1fr;
+    }
+    WsSdkRow, WsPlugRow {
+        height: 1;
+    }
+    .ws-label {
+        width: 1fr;
+        padding: 0 1;
+    }
+    WsSdkRow Button, WsPlugRow Button {
+        height: 1;
+        min-width: 3;
+        border: none;
+        margin: 0 1 0 0;
+    }
+    WsSdkRow .remove, WsPlugRow .ws-disconnect {
+        background: $error-darken-2;
+    }
+    WsPlugRow .ws-connect {
+        background: $success-darken-2;
+    }
+    #ws-add-row {
+        height: 1;
+    }
+    #ws-add-sdk-btn {
+        height: 1;
+        min-width: 7;
+        border: none;
+        margin: 0 1 0 0;
+        background: $success-darken-2;
+    }
+    #ws-add-sdk {
+        height: 1;
+        border: none;
+        padding: 0 1;
+    }
+    #ws-message {
+        height: auto;
+        max-height: 2;
+        padding: 0 1;
+        color: $text-muted;
+    }
     """
 
     BINDINGS = [
@@ -666,6 +794,8 @@ class MonitorApp(App[None]):
         Binding("p", "select_view('ports')", "ports", show=False),
         Binding("5", "select_view('limits')", "limits", show=False),
         Binding("l", "select_view('limits')", "limits", show=False),
+        Binding("6", "select_view('workshop')", "workshop", show=False),
+        Binding("w", "select_view('workshop')", "workshop", show=False),
         # Shift-S, not `s`: that one answers Skip to a parked host, and a
         # keystroke that decides a network question must not become a
         # keystroke that moves the terminal somewhere else.
@@ -679,6 +809,7 @@ class MonitorApp(App[None]):
         container_name: str | None = None,
         agent: str | None = None,
         profile_name: str | None = None,
+        workshop_name: str | None = None,
     ) -> None:
         super().__init__()
         self.work_dir = work_dir
@@ -696,6 +827,20 @@ class MonitorApp(App[None]):
         self._lxd: Lxd | None = None
         # Serializes mounts edits to workshops, which run in worker threads.
         self._workshop_lock = threading.Lock()
+        # The workshops the Workshop tab can show: the one `aiab run
+        # --workshop` opened this pane for first, then the others run here.
+        # No workshops, no tab.
+        self._ws_names = list(
+            dict.fromkeys(
+                ([workshop_name] if workshop_name else [])
+                + workshop.remembered_workshops(work_dir)
+            )
+        )
+        self._ws_index = 0
+        # The shown workshop's definition, once found (see _show_workshop).
+        self._ws_path: Path | None = None
+        # Whether Rebuild has been pressed once and waits to be confirmed.
+        self._rebuild_armed = False
         self.pdir = netwatch.pending_dir(work_dir)
         self.tails = netwatch.log_tails(work_dir)
         # Hosts already decided here whose pending file is still on disk (the
@@ -744,6 +889,7 @@ class MonitorApp(App[None]):
             yield Button("Mounts", id="tab-mounts", classes="tab")
             yield Button("Ports", id="tab-ports", classes="tab")
             yield Button("Limits", id="tab-limits", classes="tab")
+            yield Button("Workshop", id="tab-workshop", classes="tab")
             yield Static(id="policy")
             # Right of the policy line, away from the tabs: this one acts
             # rather than switching what the pane shows.
@@ -768,9 +914,23 @@ class MonitorApp(App[None]):
             yield VerticalScroll(id="port-pending")
         with Vertical(id="limits"):
             yield Vertical(id="limit-list")
+        with Vertical(id="workshop"):
+            with Horizontal(id="ws-bar"):
+                yield Button(self._ws_label(), id="ws-next")
+                yield Static(id="ws-state")
+                yield Button("Apply", id="ws-apply")
+                yield Button("Rebuild", id="ws-rebuild")
+                yield Button("Edit", id="ws-edit")
+                yield Button("↻", id="ws-reload")
+            yield VerticalScroll(id="ws-list")
+            with Horizontal(id="ws-add-row"):
+                yield Button("+ SDK", id="ws-add-sdk-btn")
+                yield Input(id="ws-add-sdk", placeholder="SDK to add: NAME [CHANNEL]")
+            yield Static(id="ws-message")
         yield VerticalScroll(id="pending")
 
     def on_mount(self) -> None:
+        self.query_one("#tab-workshop").display = bool(self._ws_names)
         self._select_view("network")
         self._refresh_policy()
         self.set_interval(netwatch.POLL_INTERVAL, self._poll)
@@ -1033,6 +1193,7 @@ class MonitorApp(App[None]):
         self.query_one("#mounts").display = view == "mounts"
         self.query_one("#ports").display = view == "ports"
         self.query_one("#limits").display = view == "limits"
+        self.query_one("#workshop").display = view == "workshop"
         for name in _VIEWS:
             self.query_one(f"#tab-{name}", Button).set_class(name == view, "active")
         if view == "domains":
@@ -1043,6 +1204,8 @@ class MonitorApp(App[None]):
             self._refresh_ports()
         elif view == "limits":
             self._refresh_limits()
+        elif view == "workshop":
+            self._refresh_workshop()
         self._flash_tab()  # stop flashing the moment the Network tab is opened
         self.refresh_bindings()
 
@@ -1410,6 +1573,231 @@ class MonitorApp(App[None]):
         self._write_log(f"set {field}={value}")
         self._refresh_limits()
 
+    # -- workshop view --
+
+    def _ws_label(self) -> str:
+        if not self._ws_names:
+            return ""
+        name = self._ws_names[self._ws_index]
+        return f"◂ {name} ▸" if len(self._ws_names) > 1 else name
+
+    def _ws(self) -> workshop.Workshop:
+        """The shown workshop, narrating from a worker thread."""
+        return workshop.Workshop(
+            name=self._ws_names[self._ws_index],
+            cwd=self.work_dir,
+            quiet=True,
+            say=lambda m: self.call_from_thread(self._ws_message, m),
+        )
+
+    def _ws_message(self, message: str) -> None:
+        """Say something on the Workshop tab, and in the log."""
+        self._write_log(message)
+        with contextlib.suppress(NoMatches):
+            self.query_one("#ws-message", Static).update(message)
+
+    def _refresh_workshop(self) -> None:
+        """Re-read the shown workshop, in a worker thread (it's a few
+        Workshop CLI calls); _show_workshop puts it up."""
+        if not self._ws_names:
+            return
+        ws = self._ws()
+
+        def load() -> None:
+            status: str | None = None
+            info: workshop.Info | None = None
+            connections: list[workshop.Connection] = []
+            path: Path | None = None
+            defined: list[tuple[str, str]] = []
+            problems: list[str] = []
+            with self._workshop_lock:
+                try:
+                    status = ws.status()
+                    if status not in (None, "Off"):
+                        info = ws.info()
+                        connections = ws.connections()
+                except workshop.WorkshopError as e:
+                    problems.append(str(e))
+                try:
+                    path = workshop.definition_path(ws, info)
+                    defined = workshop.defined_sdks(path)
+                except workshop.WorkshopError as e:
+                    problems.append(str(e))
+            self.call_from_thread(
+                self._show_workshop,
+                ws.name,
+                status,
+                workshop.sdk_entries(defined, info),
+                connections,
+                path,
+                problems,
+            )
+
+        self.run_worker(load, thread=True, group="workshop")
+
+    def _show_workshop(
+        self,
+        name: str,
+        status: str | None,
+        sdks: list[workshop.SdkEntry],
+        connections: list[workshop.Connection],
+        path: Path | None,
+        problems: list[str],
+    ) -> None:
+        if name != self._ws_names[self._ws_index]:
+            return  # cycled on to another workshop meanwhile
+        self._ws_path = path
+        state_line = status or "not found"
+        if path is not None:
+            state_line += f" · {_tilde(path)}"
+        try:
+            self.query_one("#ws-state", Static).update(state_line)
+            ws_list = self.query_one("#ws-list", VerticalScroll)
+        except NoMatches:
+            return  # tearing down
+        rows: list[Widget] = [WsSdkRow(e) for e in sdks]
+        rows += [WsPlugRow(c, name) for c in connections if c.plug]
+        for old in ws_list.query("WsSdkRow, WsPlugRow"):
+            old.remove()
+        for row in rows:
+            ws_list.mount(row)
+        for problem in problems:
+            self._ws_message(problem)
+
+    def _ws_do(self, describe: str, op: Callable[[workshop.Workshop], None]) -> None:
+        """Run a change to the shown workshop in a worker thread, then
+        re-read it."""
+        ws = self._ws()
+
+        def run() -> None:
+            with self._workshop_lock:
+                try:
+                    op(ws)
+                except Exception as exc:  # keep the UI alive
+                    message = f"{describe} failed: {exc}"
+                    if workshop.CANNOT_REFRESH_IN_PLACE in str(exc):
+                        message += "\nRebuild applies it."
+                    ws.say(message)
+            self.call_from_thread(self._refresh_workshop)
+
+        self.run_worker(run, thread=True, group="workshop")
+
+    def _ws_definition_op(
+        self, describe: str, op: Callable[[workshop.Workshop, Path], None]
+    ) -> None:
+        path = self._ws_path
+        if path is None:
+            self._ws_message(f"{describe}: couldn't find the workshop's definition")
+            return
+        self._ws_do(describe, lambda ws: op(ws, path))
+
+    def _ws_cycle(self) -> None:
+        self._ws_index = (self._ws_index + 1) % len(self._ws_names)
+        self._ws_path = None
+        self._disarm_rebuild()
+        self.query_one("#ws-next", Button).label = self._ws_label()
+        self.query_one("#ws-state", Static).update("")
+        self._refresh_workshop()
+
+    def _ws_add_sdk(self, raw: str) -> None:
+        words = raw.split()
+        if not words:
+            return
+        if len(words) > 2:
+            self._ws_message("an SDK to add is NAME, or NAME CHANNEL")
+            return
+        name, channel = words[0], words[1] if len(words) > 1 else ""
+        self._ws_definition_op(
+            f"add SDK {name}",
+            lambda ws, path: workshop.add_sdk(ws, path, name, channel),
+        )
+
+    def _ws_rebuild(self) -> None:
+        """Rebuild on the second press: it can't be undone."""
+        if not self._rebuild_armed:
+            self._rebuild_armed = True
+            button = self.query_one("#ws-rebuild", Button)
+            button.label = "Sure?"
+            button.add_class("armed")
+            self._ws_message(
+                "Rebuilding applies all of the definition, but discards changes "
+                "made inside the workshop since it was launched or refreshed, "
+                "and stops what runs in it, the agent included. Press Sure? "
+                "to go ahead."
+            )
+            self.set_timer(_REBUILD_CONFIRM, self._disarm_rebuild)
+            return
+        self._disarm_rebuild()
+        self._ws_do("rebuild", workshop.rebuild)
+
+    def _disarm_rebuild(self) -> None:
+        self._rebuild_armed = False
+        with contextlib.suppress(NoMatches):
+            button = self.query_one("#ws-rebuild", Button)
+            button.label = "Rebuild"
+            button.remove_class("armed")
+
+    def _ws_edit(self) -> None:
+        """Open the definition in $EDITOR, in a tmux window of its own."""
+        path = self._ws_path
+        if path is None:
+            self._ws_message("couldn't find the workshop's definition")
+            return
+        if "TMUX" not in os.environ:
+            self._ws_message(f"the definition is {path}")
+            return
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "editor"
+        r = subprocess.run(
+            [
+                "tmux",
+                "new-window",
+                "-n",
+                path.name,
+                f"{editor} {shlex.quote(str(path))}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            self._ws_message(f"couldn't open an editor: {r.stderr.strip()}")
+        else:
+            self._ws_message(
+                f"Editing {_tilde(path)}; Apply (or Rebuild) when you're done."
+            )
+
+    def _handle_ws_button(self, button_id: str) -> bool:
+        if button_id == "ws-next":
+            self._ws_cycle()
+        elif button_id == "ws-apply":
+            self._ws_do("apply", workshop.apply_in_place)
+        elif button_id == "ws-rebuild":
+            self._ws_rebuild()
+        elif button_id == "ws-edit":
+            self._ws_edit()
+        elif button_id == "ws-reload":
+            self._refresh_workshop()
+        else:
+            return False
+        return True
+
+    def _handle_ws_row(self, row: Widget, button: Button) -> None:
+        if isinstance(row, WsSdkRow):
+            name = row.entry.name
+            self._ws_definition_op(
+                f"remove SDK {name}",
+                lambda ws, path: workshop.remove_sdk(ws, path, name),
+            )
+        elif isinstance(row, WsPlugRow):
+            c = row.connection
+            if button.name == "disconnect":
+                self._ws_do(
+                    f"disconnect {c.plug}", lambda ws: ws.disconnect(c.plug, c.slot)
+                )
+            else:
+                self._ws_do(
+                    f"connect {c.plug}", lambda ws: ws.connect(c.plug, c.interface)
+                )
+
     def on_unmount(self) -> None:
         """Drop what outlives the pane: notifications, then port forwards."""
         self._notifier.close_all()
@@ -1427,6 +1815,9 @@ class MonitorApp(App[None]):
             return True
         if button_id == "add-domain-btn":
             self.query_one("#add-domain", Input).focus()
+            return True
+        if button_id == "ws-add-sdk-btn":
+            self.query_one("#ws-add-sdk", Input).focus()
             return True
         return False
 
@@ -1453,6 +1844,8 @@ class MonitorApp(App[None]):
             self._remove_forward(row)
         elif isinstance(row, LimitRow):
             self._apply_limit(row.field, row.query_one(Input).value.strip())
+        elif isinstance(row, (WsSdkRow, WsPlugRow)):
+            self._handle_ws_row(row, button)
 
     def _handle_input(self, event: Input.Submitted) -> None:
         input_id = event.input.id
@@ -1463,6 +1856,9 @@ class MonitorApp(App[None]):
             event.input.value = ""
         elif input_id == "add-domain":
             self._add_domain(event.value)
+            event.input.value = ""
+        elif input_id == "ws-add-sdk":
+            self._ws_add_sdk(event.value)
             event.input.value = ""
         elif input_id and input_id.startswith("limit-"):
             row = event.input.parent
@@ -1479,6 +1875,8 @@ class MonitorApp(App[None]):
             return
         if button.id and self._focus_add_input(button.id):
             return
+        if button.id and self._handle_ws_button(button.id):
+            return
         self._handle_row_button(button)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -1490,11 +1888,12 @@ def monitor(
     container_name: str | None = None,
     agent: str | None = None,
     profile_name: str | None = None,
+    workshop_name: str | None = None,
 ) -> int:
     """Run the textual monitor UI for a directory; return an exit code."""
     if not sys.stdin.isatty():
         print("aiab monitor needs an interactive terminal", file=sys.stderr)
         return 1
     with netwatch.attached(netwatch.pending_dir(work_dir)):
-        MonitorApp(work_dir, container_name, agent, profile_name).run()
+        MonitorApp(work_dir, container_name, agent, profile_name, workshop_name).run()
     return 0
