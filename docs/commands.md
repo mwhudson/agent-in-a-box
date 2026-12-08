@@ -743,7 +743,9 @@ aiab monitor [--for DIR] [--workshop NAME]
 selected from the **Network** / **Domains** / **Mounts** / **Ports** /
 **Limits** buttons in the header (or the `1`–`5` keys; `m`, `p`, and `l` also
 jump to Mounts, Ports, and Limits), and a sixth, **Workshop** (`6` or `w`),
-for a directory with workshops. One header button is not a tab: see
+for a directory with workshops. The pane `aiab run --workshop` opens
+leaves out Domains and Ports, since a workshop's traffic doesn't go through
+aiab's proxy and the port scan only covers aiab's own containers. One header button is not a tab: see
 [The Shell button](#the-shell-button).
 
 ### Network tab

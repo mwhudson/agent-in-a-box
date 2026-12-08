@@ -737,6 +737,7 @@ def test_monitor_has_no_workshop_tab_without_workshops(project, monkeypatch):
     async def scenario():
         async with app.run_test():
             assert app.query_one("#tab-workshop").display is False
+            assert app.query_one("#tab-domains").display is True
 
     asyncio.run(scenario())
 
@@ -753,6 +754,13 @@ def test_monitor_workshop_tab(project, monkeypatch):
     async def scenario():
         async with app.run_test() as pilot:
             assert app.query_one("#tab-workshop").display is True
+            # No proxy or port scan for a workshop: those tabs are hidden,
+            # and their keys do nothing.
+            assert app.query_one("#tab-domains").display is False
+            assert app.query_one("#tab-ports").display is False
+            await pilot.press("2")
+            await pilot.press("p")
+            assert app._view == "network"
             await pilot.press("w")
             await _settle(app, pilot)
             assert shown() == [

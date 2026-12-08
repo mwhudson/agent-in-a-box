@@ -132,6 +132,11 @@ _PORT_SETTLE = 2.0
 
 _VIEWS = ("network", "domains", "mounts", "ports", "limits", "workshop")
 
+# The tabs a pane for a workshop session leaves out: a workshop's traffic
+# doesn't go through aiab's proxy, and the port scan reads aiab's own
+# containers.
+_NOT_FOR_WORKSHOPS = ("domains", "ports")
+
 # How long the Rebuild button waits for its second press.
 _REBUILD_CONFIRM = 5.0
 
@@ -837,6 +842,9 @@ class MonitorApp(App[None]):
             )
         )
         self._ws_index = 0
+        # A pane `aiab run --workshop` opened, for a session in a workshop
+        # rather than one of aiab's containers.
+        self._workshop_mode = workshop_name is not None
         # The shown workshop's definition, once found (see _show_workshop).
         self._ws_path: Path | None = None
         # Whether Rebuild has been pressed once and waits to be confirmed.
@@ -931,6 +939,8 @@ class MonitorApp(App[None]):
 
     def on_mount(self) -> None:
         self.query_one("#tab-workshop").display = bool(self._ws_names)
+        for view in _NOT_FOR_WORKSHOPS:
+            self.query_one(f"#tab-{view}").display = not self._workshop_mode
         self._select_view("network")
         self._refresh_policy()
         self.set_interval(netwatch.POLL_INTERVAL, self._poll)
@@ -1015,7 +1025,8 @@ class MonitorApp(App[None]):
         if new or removed:
             self.refresh_bindings()
         self._refresh_policy()
-        self._check_ports()
+        if not self._workshop_mode:
+            self._check_ports()
         self._check_attention()
 
     def _decide(self, row: PendingRow, action: str) -> None:
@@ -1034,6 +1045,8 @@ class MonitorApp(App[None]):
             if self._view == "network" and self._pending_count > 0:
                 return True
             return None
+        if action == "select_view" and self._workshop_mode:
+            return parameters[0] not in _NOT_FOR_WORKSHOPS
         return True
 
     def action_shell(self) -> None:
