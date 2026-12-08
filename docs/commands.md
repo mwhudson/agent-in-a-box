@@ -4,6 +4,7 @@ Run `aiab run`, `aiab remove`, etc. from inside the project directory you want
 the agent to work in (or use `--for DIR` on the commands that accept it).
 
 - [aiab run](#aiab-run)
+- [aiab wrun (experimental)](#aiab-wrun-experimental)
 - [aiab shell](#aiab-shell)
 - [aiab stop](#aiab-stop)
 - [aiab remove](#aiab-remove)
@@ -75,6 +76,39 @@ aiab run --profile openrouter claude
 On first use it prompts for your OpenRouter API key and writes it to
 `~/.local/share/aiab/claude@openrouter/home/.claude/settings.json`. See
 [`aiab profile`](#aiab-profile).
+
+## aiab wrun (experimental)
+
+```
+aiab wrun AGENT [--for DIR] [--no-git-guard] [--shell] [-- AGENT_ARGS...]
+```
+
+A prototype of `aiab run` on top of [Canonical
+Workshop](https://github.com/canonical/workshop) instead of aiab's own LXD
+containers. It needs a Workshop build with three features that aren't
+upstream (the `aiab-features` branch): definitions kept outside the project
+(`--definitions`), refreshes that only add plugs applied in place, and
+`workshop remount --adopt`. Point `AIAB_WORKSHOP` at that build's `workshop`
+binary.
+
+Per directory and agent it writes a workshop definition under the
+directory's state dir (nothing goes in the repo), launches or starts the
+workshop, and runs the agent with `workshop exec` in `/project`:
+
+- The agent comes from its Workshop SDK: `claude` → `claude-code`,
+  `copilot` → `copilot`. Other agents aren't supported yet.
+- Mounts recorded with `aiab mount` become mount plugs at `/work/<name>`,
+  pointed at the host directory with `remount --adopt`. Adding one applies
+  in place, without rebuilding the workshop.
+- Claude's config plug is pointed at aiab's shared home for the agent, so an
+  existing login is reused. Unlike `aiab run`, transcripts there are shared
+  between directories.
+- The git guard covers `.git/hooks` but not `.git/config`.
+- `aiab limits`, `aiab base` and `aiab env` apply.
+
+Not carried over: the network allowlist (Workshop can't take the network
+away), `aiab monitor` notifications, clipboard, profiles, and the delayed
+stop.
 
 ## aiab shell
 

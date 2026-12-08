@@ -61,6 +61,7 @@ from . import release
 from . import shellwin
 from . import state
 from . import transcripts
+from . import wsbackend
 
 CONFIG_CONTAINER_PATH: str = CONTAINER_HOME  # agent home dir is mounted here
 
@@ -1235,6 +1236,75 @@ def run(
         if lifecycle.has_live_background_session(session, agent):
             _notify_backgrounded(session, agent)
     sys.exit(rc)
+
+
+# --------------------------------------------------------------------------
+# wrun (experimental: run the agent in a Canonical Workshop workshop)
+# --------------------------------------------------------------------------
+
+
+@main.command()
+@click.argument("agent", type=AGENT_CHOICE)
+@click.option(
+    "--for",
+    "for_dir",
+    metavar="DIR",
+    type=_DIR,
+    default=None,
+    help="run the agent for DIR (default: current directory)",
+)
+@click.option(
+    "--no-git-guard",
+    "no_git_guard",
+    is_flag=True,
+    help="don't shadow the repo's .git/hooks",
+)
+@click.option(
+    "--shell",
+    is_flag=True,
+    help="open an interactive shell instead of running the agent",
+)
+@click.argument("agent_args", nargs=-1, type=click.UNPROCESSED)
+def wrun(
+    agent: str,
+    for_dir: str | None,
+    no_git_guard: bool,
+    shell: bool,
+    agent_args: tuple[str, ...],
+) -> None:
+    """Run an agent in a Canonical Workshop workshop (experimental).
+
+    Needs a Workshop with out-of-tree definitions, in-place refresh and
+    `remount --adopt`; set AIAB_WORKSHOP to its `workshop` binary. Uses the
+    directory's recorded mounts, base and limits; see aiab.wsbackend for what
+    is and isn't carried over from `aiab run`.
+    """
+    cfg = agents.get(agent)
+    work_dir = _realdir(for_dir)
+    base = state.get_base(work_dir)
+    if f"ubuntu@{base}" not in wsbackend.SUPPORTED_BASES:
+        raise click.ClickException(f"Workshop has no ubuntu@{base} base")
+
+    guard = not no_git_guard
+    host_hooks = work_dir / ".git" / "hooks"
+    if guard and host_hooks.is_dir():
+        _reseed_tree(state.git_guard_dir(work_dir) / "hooks", host_hooks)
+
+    try:
+        ws = wsbackend.prepare(agent, work_dir, base, guard)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+    except subprocess.CalledProcessError as e:
+        raise click.ClickException(
+            f"{shlex.join(e.cmd)} failed:\n{(e.stderr or '').strip()}"
+        )
+
+    argv = ws.exec_argv(
+        _agent_command(cfg, agent_args, shell),
+        state.get_env(work_dir, agent),
+        "/project",
+    )
+    os.execvp(argv[0], argv)
 
 
 # --------------------------------------------------------------------------
