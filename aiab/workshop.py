@@ -56,6 +56,24 @@ from . import state
 # The workshop CLI to drive.
 WORKSHOP_ENV = "AIAB_WORKSHOP"
 
+
+def environment() -> dict[str, str]:
+    """The variables that say which Workshop to use: AIAB_WORKSHOP (which
+    CLI) and the WORKSHOP_* ones (which daemon, e.g. WORKSHOP_SOCKET for a
+    development workshopd).
+
+    aiab carries these over to what it runs under tmux, which otherwise gets
+    the tmux server's environment rather than the caller's: a session or
+    pane started from an existing server would quietly drive a different
+    Workshop.
+    """
+    return {
+        k: v
+        for k, v in sorted(os.environ.items())
+        if k == WORKSHOP_ENV or k.startswith("WORKSHOP_")
+    }
+
+
 # Where Workshop mounts the project inside every workshop.
 PROJECT_TARGET = "/project"
 

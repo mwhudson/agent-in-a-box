@@ -141,7 +141,11 @@ kept outside the project (`--definitions`), pointing a plug at an existing
 directory while the workshop runs (`workshop remount --adopt`), and
 applying definition changes without a rebuild (`workshop refresh
 --in-place`). Set `AIAB_WORKSHOP` to a `workshop` binary built from the
-`aiab-features` branch.
+`aiab-features` branch, and to use a `workshopd` built from it alongside
+the installed one, set `WORKSHOP_SOCKET` to its socket. aiab passes
+`AIAB_WORKSHOP` and the `WORKSHOP_*` variables on to the tmux session and
+the monitor pane, which tmux would otherwise start with its server's
+environment.
 
 `--add-mount`, `--base` and `--profile` don't apply: mounts, the base and
 the SDKs belong in the definition (use `aiab mount` for mounts). Not carried

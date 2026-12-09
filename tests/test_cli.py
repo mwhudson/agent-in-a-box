@@ -3,6 +3,7 @@
 # Only the host-side filesystem helpers are covered here; the parts that drive
 # LXD (containers, devices) need a live LXD and are exercised manually.
 
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ import click
 import click.testing
 
 from aiab import CONTAINER_HOME
-from aiab import agents, attention, lxd, profiles, shellwin, state
+from aiab import agents, attention, cli, lxd, profiles, shellwin, state
 
 from aiab.cli import (
     _agent_command,
@@ -607,6 +608,46 @@ def test_reexec_runs_the_command_it_is_given_and_marks_the_pane(monkeypatch, tmp
     assert 'set-option -p -t "$TMUX_PANE" @aiab_shell claude-proj' in body
     # Not this invocation again: that is what the caller is avoiding.
     assert "aiab shell" not in body
+
+
+def test_reexec_carries_which_workshop_to_use(monkeypatch, tmp_path):
+    # tmux starts the window with its server's environment, so a session
+    # started from an existing server would otherwise drive the default
+    # Workshop rather than the one these name.
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("aiab.cli.tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr("aiab.cli.subprocess.run", fake_run)
+    monkeypatch.setattr("aiab.cli.focus.enable", lambda: True)
+    monkeypatch.setenv("AIAB_WORKSHOP", "/opt/my workshop/bin/workshop")
+    monkeypatch.setenv("WORKSHOP_SOCKET", "/home/me/ws/workshop.socket")
+    with pytest.raises(SystemExit):
+        _reexec_under_tmux("aiab-claude-proj", "claude")
+
+    script = next(p for p in tmp_path.iterdir() if p.name.startswith("aiab-run-"))
+    body = script.read_text()
+    assert "export AIAB_WORKSHOP='/opt/my workshop/bin/workshop'\n" in body
+    assert "export WORKSHOP_SOCKET=/home/me/ws/workshop.socket\n" in body
+
+
+def test_monitor_pane_carries_which_workshop_to_use(monkeypatch, tmp_path):
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, stdout="%9\n", stderr="")
+
+    monkeypatch.setattr("aiab.cli.subprocess.run", fake_run)
+    monkeypatch.setenv("WORKSHOP_SOCKET", "/home/me/ws/workshop.socket")
+    monkeypatch.delenv("AIAB_WORKSHOP", raising=False)
+    with cli._monitor_pane(tmp_path, None, enabled=True, workshop_name="dev"):
+        pass
+
+    split = next(c for c in calls if "split-window" in c)
+    argv = shlex.split(split[-1])
+    assert argv[:2] == ["env", "WORKSHOP_SOCKET=/home/me/ws/workshop.socket"]
+    assert "--workshop=dev" in argv
 
 
 # ---------------------------------------------------------------------------

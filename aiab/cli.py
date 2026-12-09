@@ -434,6 +434,9 @@ def _reexec_under_tmux(
     # Write a bash wrapper that tees stderr and records the exit code, both to
     # files the outer process can read after tmux exits.
     #
+    # It also exports which Workshop to use (see workshop.environment): tmux
+    # starts the script with its server's environment, not ours.
+    #
     # The trailing kill-session is what returns the terminal. A lone session
     # dies with its only window, but a grouped one shares the *other* runs'
     # windows, so when our agent exits tmux would simply show somebody else's
@@ -446,7 +449,11 @@ def _reexec_under_tmux(
             script_fd,
             (
                 "#!/bin/bash\n"
-                f"export {_EXIT_NOTICE_ENV}={shlex.quote(notice_path)}\n"
+                + "".join(
+                    f"export {k}={shlex.quote(v)}\n"
+                    for k, v in workshop.environment().items()
+                )
+                + f"export {_EXIT_NOTICE_ENV}={shlex.quote(notice_path)}\n"
                 f"{mark_cmd}"
                 f"{inner} 2> >(tee {shlex.quote(log_path)} >&2)\n"
                 f"echo $? > {shlex.quote(rc_path)}\n"
@@ -577,8 +584,12 @@ def _monitor_pane(
     """
     pane_id = None
     if enabled:
+        # tmux runs the pane with its server's environment, so say which
+        # Workshop the Workshop tab should use (see workshop.environment).
+        env = [f"{k}={v}" for k, v in workshop.environment().items()]
         monitor_cmd = shlex.join(
             [
+                *(["env", *env] if env else []),
                 _self_argv0(),
                 "monitor",
                 f"--for={work_dir}",
