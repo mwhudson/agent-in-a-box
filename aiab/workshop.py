@@ -48,6 +48,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -578,6 +579,42 @@ def check_login(ws: Workshop, sdk: AgentSdk) -> None:
     )
 
 
+# How often to look again at a workshop that's busy with a change.
+_SETTLE_INTERVAL = 2.0
+
+
+def settle(ws: Workshop, status: str | None) -> str | None:
+    """Wait out a change in progress (a refresh, say, from the monitor or
+    another terminal), and fail clearly on a workshop that needs the user;
+    return the status it settles at.
+
+    Workshop calls a workshop "Pending" while a change runs on it, and
+    "Waiting" when one has paused on an error (`refresh --wait-on-error`),
+    which only the user can resolve; in "Error" a change failed.
+    """
+    if status == "Pending":
+        ws.say(
+            f"Workshop {ws.name!r} is busy with a change (see `workshop "
+            f"changes`); waiting for it to finish. Ctrl-C to stop waiting."
+        )
+        while status == "Pending":
+            time.sleep(_SETTLE_INTERVAL)
+            status = ws.status()
+        ws.say(f"Workshop {ws.name!r} is {status} now.")
+    if status == "Waiting":
+        raise WorkshopError(
+            f"workshop {ws.name!r} is waiting: a change on it paused on an error. "
+            f"See `workshop changes` and `workshop tasks`, then finish it with "
+            f"`workshop refresh --continue {ws.name}` or `--abort`."
+        )
+    if status == "Error":
+        raise WorkshopError(
+            f"workshop {ws.name!r} is in error; see `workshop info {ws.name}` and "
+            f"`workshop changes`."
+        )
+    return status
+
+
 def bring_up(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> Info:
     """Make sure the workshop exists, is running and has the agent SDK;
     return its info.
@@ -601,11 +638,17 @@ def bring_up(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> Info:
             f"To create one with the agent in it:\n\n"
             f"  workshop init {ws.name} --sdks {sdk.sdk}"
         )
+    status = settle(ws, status)
     if status == "Off":
         ws.launch()
-        status = ws.status()
-    if status != "Ready":
+        status = settle(ws, ws.status())
+    if status == "Stopped":
         ws.start()
+    elif status != "Ready":
+        raise WorkshopError(
+            f"workshop {ws.name!r} is {status!r}, which aiab doesn't know how to "
+            f"run an agent in; see `workshop info {ws.name}`."
+        )
 
     info = ws.info()
     if sdk.sdk not in info.sdks:

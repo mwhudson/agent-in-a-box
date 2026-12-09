@@ -282,6 +282,43 @@ def test_off_workshop_is_launched_and_stopped_started(project):
     assert fake.changes() == [["start", "dev"]]
 
 
+def test_busy_workshop_is_waited_for(project, monkeypatch):
+    # A refresh (from the monitor, say) makes the workshop Pending; starting
+    # it then would fail with "change in progress".
+    fake = FakeWorkshop(project, status="Pending")
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            fake.status = "Ready"
+
+    monkeypatch.setattr(workshop.time, "sleep", sleep)
+    said: list[str] = []
+    ws = workshop.Workshop(
+        name="dev", cwd=project, runner=fake, binary="workshop", say=said.append
+    )
+    workshop.bring_up(ws, workshop.agent_sdk("claude"), git_guard=False)
+    assert len(sleeps) == 2
+    assert "busy with a change" in said[0]
+    assert fake.changes() == []
+
+
+@pytest.mark.parametrize(
+    "status, message",
+    [
+        ("Waiting", "refresh --continue dev"),
+        ("Error", "is in error"),
+        ("Unknown", "doesn't know how to"),
+    ],
+)
+def test_workshop_needing_the_user_is_explained(project, status, message):
+    fake = FakeWorkshop(project, status=status)
+    with pytest.raises(workshop.WorkshopError, match=re.escape(message)):
+        workshop.bring_up(make(fake, project), workshop.agent_sdk("claude"), False)
+    assert fake.changes() == []
+
+
 def test_missing_workshop_says_how_to_create(project):
     fake = FakeWorkshop(project, status=None)
     with pytest.raises(
