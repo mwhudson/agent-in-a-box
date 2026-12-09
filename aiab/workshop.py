@@ -20,8 +20,11 @@ usual. aiab only changes the definition when asked to. What it adds:
 
 - runs the agent, from the agent's Workshop SDK, with the arguments,
   environment and working directory `aiab run` would use;
-- points the agent SDK's config plug at aiab's shared per-agent home, so the
-  login aiab already has is reused;
+- gets the agent its login from the host keyring through Workshop's secret
+  interface: the starter definition declares a secret slot, aiab connects
+  the agent SDK's secret plug to it when it creates the workshop, and says
+  what's missing (slot, connection, keyring item) when the agent won't get
+  it. aiab's own shared logins aren't used;
 - keeps the git guard's copy of .git/hooks behind a mount plug that the
   definition puts over /project/.git/hooks.
 
@@ -50,7 +53,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import WORK_PREFIX
-from . import lxd
 from . import state
 
 # The workshop CLI to drive.
@@ -105,16 +107,27 @@ class AgentSdk:
     """The Workshop SDK an aiab agent maps to."""
 
     sdk: str
-    # The SDK's mount plug for the agent's config directory, and where that
-    # directory lives under aiab's shared per-agent home. None if the SDK has
-    # none (the agent then logs in per workshop).
-    config_plug: str | None = None
-    config_dir: str | None = None
+    # The SDK's secret plug for the agent's login, the system slot aiab
+    # declares for it, and the attributes of the host keyring item that slot
+    # looks up. None if the SDK has no such plug: the agent then logs in
+    # inside the workshop, which keeps the login in the SDK's config plug.
+    secret_plug: str | None = None
+    secret_slot: str | None = None
+    keyring: tuple[tuple[str, str], ...] = ()
+    # The command, in the workshop, that makes a login to put in the keyring.
+    login_command: str = ""
 
 
 AGENT_SDKS: dict[str, AgentSdk] = {
+    # The claude-code SDK's wrapper exports the oauth-token secret, a token
+    # from `claude setup-token`, as CLAUDE_CODE_OAUTH_TOKEN. The keyring item
+    # is the one the SDK's README has you store.
     "claude": AgentSdk(
-        "claude-code", config_plug="claude-config", config_dir=".claude"
+        "claude-code",
+        secret_plug="oauth-token",
+        secret_slot="claude-oauth",
+        keyring=(("service", "claude-code"),),
+        login_command="claude setup-token",
     ),
     "copilot": AgentSdk("copilot"),
 }
@@ -373,10 +386,11 @@ class Workshop:
         """The workshop's plugs (connected or not) and their connections."""
         return parse_connections(self._query("connections", "--no-headers", self.name))
 
-    def connect(self, plug: str, interface: str) -> None:
-        """Connect plug (WORKSHOP/SDK:PLUG) to the system slot for its
-        interface, which is where Workshop connects plugs by default."""
-        self._change("connect", plug, f":{interface}")
+    def connect(self, plug: str, slot: str = "") -> None:
+        """Connect plug (WORKSHOP/SDK:PLUG) to slot, a system slot if it's
+        just ":NAME"; by default, to the system slot with the plug's
+        interface (which fails if there are several)."""
+        self._change("connect", plug, slot or f"{self.name}/system")
 
     def disconnect(self, plug: str, slot: str = "") -> None:
         self._change("disconnect", plug, *([slot] if slot else []))
@@ -415,8 +429,21 @@ def starter_definition(
         f"name: {name}",
         f"base: ubuntu@{base}",
         "sdks:",
-        f"  - name: {sdk.sdk}",
     ]
+    if sdk.secret_slot:
+        lines += [
+            f"  # Where {sdk.sdk}:{sdk.secret_plug} finds the agent's login: the",
+            "  # host keyring item with these attributes. aiab connects the plug",
+            "  # to it when it creates the workshop; `workshop disconnect` stops that.",
+            "  - name: system",
+            "    slots:",
+            f"      {sdk.secret_slot}:",
+            "        interface: secret",
+            "        collection: default",
+            "        attributes:",
+            *[f"          {k}: {v}" for k, v in sdk.keyring],
+        ]
+    lines.append(f"  - name: {sdk.sdk}")
     if git_hooks or mounts:
         lines.append("    plugs:")
     if git_hooks:
@@ -466,6 +493,89 @@ def create(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> None:
     # --definitions registers the project with its definitions in defs, so
     # every later command finds them on its own.
     ws.launch(definitions=defs)
+    if sdk.secret_plug and sdk.secret_slot:
+        # Workshop never connects a secret plug by itself: that's for the
+        # user, which here is asking aiab to set the workshop up.
+        try:
+            ws.connect(secret_plug(ws, sdk), f":{sdk.secret_slot}")
+        except WorkshopError as e:
+            ws.say(f"Warning: {e}")
+
+
+def secret_plug(ws: Workshop, sdk: AgentSdk) -> str:
+    return f"{ws.name}/{sdk.sdk}:{sdk.secret_plug}"
+
+
+def keyring_has(attributes: tuple[tuple[str, str], ...]) -> bool | None:
+    """Whether the host keyring has an item with these attributes, or None
+    if that can't be checked (no secret-tool). The value goes nowhere."""
+    try:
+        r = subprocess.run(
+            ["secret-tool", "lookup", *[a for pair in attributes for a in pair]],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    return r.returncode == 0
+
+
+def check_login(ws: Workshop, sdk: AgentSdk) -> None:
+    """Say what's missing for the agent to get its login from the host
+    keyring: the slot, the connection, or the keyring item. aiab connects
+    the plug only when it creates the workshop, so a plug the user
+    disconnected stays that way."""
+    if not sdk.secret_plug or not sdk.secret_slot:
+        return
+    plug = secret_plug(ws, sdk)
+    slot = f"{ws.name}/system:{sdk.secret_slot}"
+    connections = ws.connections()
+    mine = [c for c in connections if c.plug == plug]
+    if not mine:
+        ws.say(
+            f"Note: the {sdk.sdk} SDK has no {sdk.secret_plug!r} secret plug, "
+            f"so the agent logs in inside the workshop."
+        )
+        return
+    if not any(c.connected for c in mine):
+        if any(c.slot == slot for c in connections):
+            how = f"`workshop connect {plug} :{sdk.secret_slot}`"
+        else:
+            attributes = "".join(f"\n          {k}: {v}" for k, v in sdk.keyring)
+            how = (
+                f"a secret slot for it on the system entry of the definition:"
+                f"\n\n  - name: system\n    slots:\n      {sdk.secret_slot}:"
+                f"\n        interface: secret\n        collection: default"
+                f"\n        attributes:{attributes}\n\n"
+                f"`workshop refresh {ws.name}`, and "
+                f"`workshop connect {plug} :{sdk.secret_slot}`"
+            )
+        ws.say(
+            f"Note: {plug} isn't connected, so the agent doesn't get its login "
+            f"from the host keyring. To have it do that, add {how}."
+        )
+        return
+    if not any(c.slot == slot for c in mine):
+        return  # connected to a slot of the user's; its lookup is theirs
+    found = keyring_has(sdk.keyring)
+    if found:
+        return
+    lookup = " ".join(f"{k} {v}" for k, v in sdk.keyring)
+    if found is None:
+        ws.say(
+            f"Note: couldn't check the host keyring for the agent's login "
+            f"(`secret-tool lookup {lookup}`); install libsecret-tools."
+        )
+        return
+    ws.say(
+        f"Note: the host keyring has no login for {plug} yet, so the agent "
+        f"will ask you to log in, and keep that login in the workshop. To "
+        f"put one in the keyring, make it with\n\n"
+        f"  workshop exec {ws.name} -- {sdk.login_command}\n\n"
+        f"and store it (secret-tool asks for it) with\n\n"
+        f"  secret-tool store --label='{sdk.sdk} login' --collection=default "
+        f"{lookup}\n"
+    )
 
 
 def bring_up(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> Info:
@@ -511,20 +621,14 @@ def bring_up(ws: Workshop, sdk: AgentSdk, git_guard: bool) -> Info:
 
 
 def adoptions(
-    ws: Workshop, info: Info, agent: str, sdk: AgentSdk, git_guard: bool
+    ws: Workshop, info: Info, sdk: AgentSdk, git_guard: bool
 ) -> list[tuple[Mount, Path]]:
-    """The mount plugs aiab points at host directories, and where."""
-    result: list[tuple[Mount, Path]] = []
+    """The mount plugs aiab points at host directories, and where.
 
-    if sdk.config_plug and sdk.config_dir:
-        mount = info.mount(sdk.sdk, sdk.config_plug)
-        if mount is None:
-            ws.say(
-                f"Warning: the {sdk.sdk} SDK has no {sdk.config_plug!r} plug; "
-                f"the agent won't share aiab's login."
-            )
-        else:
-            result.append((mount, lxd.agent_home_dir(agent) / sdk.config_dir))
+    Not the agent's config: that stays the workshop's own, and the login
+    comes from the host keyring (see check_login).
+    """
+    result: list[tuple[Mount, Path]] = []
 
     if git_guard and (info.project / ".git").is_dir():
         mount = info.mount_at(GIT_HOOKS_TARGET)

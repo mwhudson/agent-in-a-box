@@ -1319,7 +1319,8 @@ def _run_in_workshop(
         sdk = workshop.agent_sdk(agent)
         info = workshop.bring_up(ws, sdk, git_guard)
         workshop.remember_workshop(info.project, name)
-        wanted = workshop.adoptions(ws, info, agent, sdk, git_guard)
+        workshop.check_login(ws, sdk)
+        wanted = workshop.adoptions(ws, info, sdk, git_guard)
         host_hooks = info.project / ".git" / "hooks"
         if git_guard and host_hooks.is_dir():
             _reseed_tree(state.git_guard_dir(info.project) / "hooks", host_hooks)

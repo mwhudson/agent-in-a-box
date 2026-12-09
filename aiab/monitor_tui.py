@@ -1807,9 +1807,7 @@ class MonitorApp(App[None]):
                     f"disconnect {c.plug}", lambda ws: ws.disconnect(c.plug, c.slot)
                 )
             else:
-                self._ws_do(
-                    f"connect {c.plug}", lambda ws: ws.connect(c.plug, c.interface)
-                )
+                self._ws_do(f"connect {c.plug}", lambda ws: ws.connect(c.plug))
 
     def on_unmount(self) -> None:
         """Drop what outlives the pane: notifications, then port forwards."""

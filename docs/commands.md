@@ -99,9 +99,28 @@ every `workshop` command works on it as usual. It:
 - checks the definition has the agent's SDK (`claude` → `claude-code`,
   `copilot` → `copilot`; other agents aren't supported yet), and if not,
   says what to add;
-- points Claude's `claude-config` plug at aiab's shared home for the agent,
-  so an existing login is reused (transcripts there are shared between
-  workshops);
+- gets the agent its login from your host keyring, through Workshop's
+  [secret interface](https://ubuntu.com/workshop/docs/explanation/interfaces/secret-interface/),
+  rather than aiab's shared logins. The starter definition has a `secret`
+  slot on the `system` SDK, `claude-oauth`, that looks up the keyring item
+  with `service: claude-code` (the one the claude-code SDK's README has you
+  store), and when aiab creates the workshop it connects the SDK's
+  `oauth-token` plug to it. The SDK's `claude` wrapper then runs Claude
+  with that token. On later runs aiab only checks, and says what's missing:
+  the slot, the connection (aiab doesn't reconnect a plug you disconnected),
+  or the keyring item, with the commands to add it:
+
+  ```
+  workshop exec NAME -- claude setup-token
+  secret-tool store --label='claude-code login' --collection=default service claude-code
+  ```
+
+  `secret-tool` (in `libsecret-tools`) asks for the token, so it isn't on a
+  command line. Without a keyring login Claude asks you to log in, and keeps
+  that in the workshop's own `claude-config` plug, per workshop. Workshop's
+  docs are clear that a connected secret can be read by anything in the
+  workshop, the agent included: it keeps the token out of files and
+  definitions, not away from the agent;
 - for the git guard, points a mount plug over `/project/.git/hooks` at its
   copy of the hooks, and asks you to add the plug if the definition lacks
   it (`--no-git-guard` skips this). A mount plug can only cover a directory,

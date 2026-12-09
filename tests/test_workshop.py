@@ -22,6 +22,8 @@ def isolated_state(tmp_path, monkeypatch):
                 monkeypatch.setattr(state, attr, tmp_path / path.name)
     monkeypatch.setattr(state, "_DIRSTATE_DIR", tmp_path / "dirstate")
     monkeypatch.setattr(lxd, "agent_home_dir", lambda agent: tmp_path / "homes" / agent)
+    # Never look in the real host keyring.
+    monkeypatch.setattr(workshop, "keyring_has", lambda attributes: True)
 
 
 @pytest.fixture
@@ -78,6 +80,11 @@ class FakeWorkshop:
         self.refresh_fails = False
         # Plugs (WORKSHOP/SDK:PLUG) that have been disconnected.
         self.disconnected: set[str] = set()
+        # The claude-code SDK's oauth-token secret plug: whether the system
+        # SDK has the slot for it, and whether they're connected.
+        self.secret_plug = True
+        self.secret_slot = False
+        self.secret_connected = False
 
     def connections(self) -> str:
         plugs = ["claude-config"] + (["git-hooks"] if self.hooks_plug else [])
@@ -87,6 +94,13 @@ class FakeWorkshop:
             ref = f"{self.name}/claude-code:{plug}"
             slot = "-" if ref in self.disconnected else f"{self.name}/system:mount"
             lines.append(f"mount      {ref}  {slot}  -")
+        slot = f"{self.name}/system:claude-oauth"
+        if self.secret_plug:
+            connected = self.secret_connected
+            plug = f"{self.name}/claude-code:oauth-token"
+            lines.append(f"secret  {plug}  {slot if connected else '-'}  manual")
+        if self.secret_slot and not (self.secret_plug and self.secret_connected):
+            lines.append(f"secret  -  {slot}  -")
         return "\n".join(lines) + "\n"
 
     def info(self) -> str:
@@ -147,10 +161,15 @@ class FakeWorkshop:
             self.status = "Ready"
             if args[0] == "--definitions":
                 self.definitions = Path(args[1])
+                self.secret_slot = True  # the starter definition has it
                 self.refresh()
         elif sub == "connections":
             stdout = self.connections()
         elif sub == "connect":
+            if args[0].endswith(":oauth-token"):
+                if not (self.secret_slot and args[1] == ":claude-oauth"):
+                    raise subprocess.CalledProcessError(1, cmd, stderr="no slot\n")
+                self.secret_connected = True
             self.disconnected.discard(args[0])
         elif sub == "disconnect":
             self.disconnected.add(args[0])
@@ -184,7 +203,8 @@ def make(fake: FakeWorkshop, cwd: Path) -> workshop.Workshop:
 def prepare(ws, agent="claude", git_guard=True):
     sdk = workshop.agent_sdk(agent)
     info = workshop.bring_up(ws, sdk, git_guard)
-    workshop.adopt_all(ws, workshop.adoptions(ws, info, agent, sdk, git_guard))
+    workshop.check_login(ws, sdk)
+    workshop.adopt_all(ws, workshop.adoptions(ws, info, sdk, git_guard))
     return info
 
 
@@ -230,7 +250,9 @@ def test_parse_info_double_quoted_and_workshop_source():
 # -- bring_up / adoptions --
 
 
-def test_ready_workshop_adopts_config_and_hooks(project, tmp_path):
+def test_ready_workshop_adopts_hooks_not_config(project, tmp_path):
+    # The agent's config plug stays the workshop's own: the login comes from
+    # the keyring (see check_login), not from aiab's shared home.
     (project / ".git").mkdir()
     fake = FakeWorkshop(project)
     prepare(make(fake, project))
@@ -238,17 +260,10 @@ def test_ready_workshop_adopts_config_and_hooks(project, tmp_path):
         [
             "remount",
             "--adopt",
-            "dev/claude-code:claude-config",
-            str(tmp_path / "homes" / "claude" / ".claude"),
-        ],
-        [
-            "remount",
-            "--adopt",
             "dev/claude-code:git-hooks",
             str(state.git_guard_dir(project) / "hooks"),
         ],
     ]
-    assert (tmp_path / "homes" / "claude" / ".claude").is_dir()
 
     # Already pointed at the right places: nothing to do the second time.
     fake.calls.clear()
@@ -259,7 +274,7 @@ def test_ready_workshop_adopts_config_and_hooks(project, tmp_path):
 def test_off_workshop_is_launched_and_stopped_started(project):
     fake = FakeWorkshop(project, status="Off")
     prepare(make(fake, project), git_guard=False)
-    assert [c[0] for c in fake.changes()] == ["launch", "remount"]
+    assert [c[0] for c in fake.changes()] == ["launch"]
 
     fake.status = "Stopped"
     fake.calls.clear()
@@ -405,11 +420,21 @@ def test_creates_workshop_outside_a_project(project, tmp_path):
     defs = workshop.definitions_dir(project)
     assert [c[:3] for c in fake.changes()] == [
         ["launch", "--definitions", str(defs)],
-        ["remount", "--adopt", "dev/claude-code:claude-config"],
+        ["connect", "dev/claude-code:oauth-token", ":claude-oauth"],
         ["remount", "--adopt", "dev/claude-code:git-hooks"],
     ]
     text = (defs / ".workshop" / "dev.yaml").read_text()
-    assert "name: dev\nbase: ubuntu@26.04\nsdks:\n  - name: claude-code\n" in text
+    assert "name: dev\nbase: ubuntu@26.04\nsdks:\n" in text
+    assert (
+        "  - name: system\n"
+        "    slots:\n"
+        "      claude-oauth:\n"
+        "        interface: secret\n"
+        "        collection: default\n"
+        "        attributes:\n"
+        "          service: claude-code\n"
+        "  - name: claude-code\n"
+    ) in text
     assert "workshop-target: /project/.git/hooks" in text
     assert sorted(p.name for p in project.iterdir()) == [".git", "src"]
 
@@ -623,6 +648,63 @@ def test_aiab_mount_changes_remembered_workshops(launched, tmp_path, monkeypatch
     assert workshop.mount_plug_name(lib) not in path.read_text()
 
 
+# -- the agent's login, from the host keyring --
+
+
+def _login_notes(fake, project):
+    said: list[str] = []
+    ws = workshop.Workshop(
+        name="dev", cwd=project, runner=fake, binary="workshop", say=said.append
+    )
+    workshop.check_login(ws, workshop.agent_sdk("claude"))
+    return said
+
+
+def test_login_connected_and_in_keyring_says_nothing(project):
+    fake = FakeWorkshop(project)
+    fake.secret_slot = fake.secret_connected = True
+    assert _login_notes(fake, project) == []
+    assert fake.changes() == []
+
+
+def test_login_not_connected_isnt_connected_by_aiab(project):
+    # Only creating the workshop connects the plug: one the user
+    # disconnected stays that way, with a note on how to connect it.
+    fake = FakeWorkshop(project)
+    fake.secret_slot = True
+    [note] = _login_notes(fake, project)
+    assert "isn't connected" in note
+    assert "`workshop connect dev/claude-code:oauth-token :claude-oauth`" in note
+    assert fake.changes() == []
+
+
+def test_login_without_slot_says_what_to_add(project):
+    [note] = _login_notes(FakeWorkshop(project), project)
+    assert "      claude-oauth:\n        interface: secret" in note
+    assert "          service: claude-code" in note
+    assert "`workshop refresh dev`" in note
+
+
+def test_login_missing_from_keyring_says_how_to_add_it(project, monkeypatch):
+    fake = FakeWorkshop(project)
+    fake.secret_slot = fake.secret_connected = True
+    monkeypatch.setattr(workshop, "keyring_has", lambda attributes: False)
+    [note] = _login_notes(fake, project)
+    assert "workshop exec dev -- claude setup-token" in note
+    assert "--collection=default service claude-code" in note
+
+    monkeypatch.setattr(workshop, "keyring_has", lambda attributes: None)
+    [note] = _login_notes(fake, project)
+    assert "libsecret-tools" in note
+
+
+def test_login_on_sdk_without_secret_plug(project):
+    fake = FakeWorkshop(project)
+    fake.secret_plug = False
+    [note] = _login_notes(fake, project)
+    assert "no 'oauth-token' secret plug" in note
+
+
 # -- the monitor's Workshop tab --
 
 
@@ -701,11 +783,11 @@ def test_rebuild_points_plugs_back_at_their_sources(project):
     workshop.rebuild(ws)
 
     assert fake.changes()[0] == ["refresh", "dev"]
-    assert {c[2] for c in fake.changes()[1:]} == {
-        "dev/claude-code:claude-config",
-        "dev/claude-code:git-hooks",
-    }
-    assert workshop.parse_info(fake.info()).sdks == before.sdks
+    assert [c[2] for c in fake.changes()[1:]] == ["dev/claude-code:git-hooks"]
+    after = workshop.parse_info(fake.info())
+    assert after.mount_at("/project/.git/hooks") == before.mount_at(
+        "/project/.git/hooks"
+    )
 
 
 def _monitor(project, monkeypatch, fake):
@@ -764,9 +846,11 @@ def test_monitor_workshop_tab(project, monkeypatch):
             await pilot.press("w")
             await _settle(app, pilot)
             assert shown() == [
+                "sdk system",
                 "sdk claude-code",
                 "mount claude-code:claude-config → system:mount",
                 "mount claude-code:git-hooks → system:mount",
+                "secret claude-code:oauth-token → system:claude-oauth (manual)",
             ]
 
             # Disconnecting acts at once, and the row then offers Connect.
@@ -779,10 +863,11 @@ def test_monitor_workshop_tab(project, monkeypatch):
             ]
             await pilot.click("WsPlugRow .ws-connect")
             await _settle(app, pilot)
+            # To the system slot with the plug's interface.
             assert fake.changes()[-1] == [
                 "connect",
                 "dev/claude-code:claude-config",
-                ":mount",
+                "dev/system",
             ]
 
             # Adding an SDK only edits the definition.
@@ -791,7 +876,7 @@ def test_monitor_workshop_tab(project, monkeypatch):
             inp.value = "go 1.22/stable"
             await pilot.press("enter")
             await _settle(app, pilot)
-            assert shown()[1] == "sdk go (1.22/stable) · not installed yet"
+            assert shown()[2] == "sdk go (1.22/stable) · not installed yet"
             assert fake.changes()[-1][0] == "connect"
 
             # Apply can't add it in place; Rebuild takes two presses.
