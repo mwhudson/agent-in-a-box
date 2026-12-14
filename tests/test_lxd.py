@@ -8,7 +8,6 @@ import pytest
 from aiab import lxd
 from aiab.lxd import Container, Lxd, container_name_for_dir, dir_slug, is_source_device
 
-
 # ---------------------------------------------------------------------------
 # container_name_for_dir
 # ---------------------------------------------------------------------------
@@ -154,22 +153,36 @@ def test_extra_mount_not_recognised():
 # ---------------------------------------------------------------------------
 
 
-def _fake_lxc(monkeypatch, snapshot):
+def _fake_lxc(monkeypatch, snapshot, extensions=(), patches=None, execs=None):
     """Patch lxd's subprocess.run; return a list recording every lxc subcommand.
 
-    `query` calls return the given snapshot as JSON; every other call returns a
+    `query` calls for the instance return the given snapshot as JSON, and one
+    for the server (/1.0) reports `extensions`; a PATCH is recorded as "patch"
+    and its body appended to `patches`, if given. Every other call returns a
     successful empty result. The recorded list holds the lxc verb(s) of each
     call (e.g. "query", "config set", "config device remove") so tests can
-    assert how many round-trips happened.
+    assert how many round-trips happened; `execs`, if given, collects the
+    argv of each `exec`.
     """
     calls: list[str] = []
 
     def fake_run(cmd, *args, **kwargs):
         # `lxc query` carries the project in the URL, not via --project, so it
         # has no --project prefix; everything else is ["lxc","--project",P,...].
-        if "query" in cmd:
+        if cmd[:2] == ["lxc", "query"]:
+            if "-X" in cmd and cmd[cmd.index("-X") + 1] == "PATCH":
+                calls.append("patch")
+                if patches is not None:
+                    patches.append(json.loads(cmd[cmd.index("--data") + 1]))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[-1].startswith("/1.0?"):
+                calls.append("server")
+                body = {"api_extensions": list(extensions)}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
             calls.append("query")
             return subprocess.CompletedProcess(cmd, 0, json.dumps(snapshot), "")
+        if execs is not None and cmd[3:4] == ["exec"]:
+            execs.append(cmd)
         rest = cmd[3:]  # skip ["lxc", "--project", P]
         calls.append(" ".join(rest[:2]) if len(rest) > 1 else rest[0])
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -178,8 +191,8 @@ def _fake_lxc(monkeypatch, snapshot):
     return calls
 
 
-def _container(monkeypatch, snapshot):
-    calls = _fake_lxc(monkeypatch, snapshot)
+def _container(monkeypatch, snapshot, **kwargs):
+    calls = _fake_lxc(monkeypatch, snapshot, **kwargs)
     return Container(Lxd("aiab"), "c1"), calls
 
 
@@ -480,3 +493,181 @@ def test_apply_limits_unchanged_is_free(monkeypatch):
     c.apply_limits(cpu=2, memory="4GiB")
     assert "config set" not in calls
     assert calls.count("query") == 1
+
+
+# ---------------------------------------------------------------------------
+# device changes (queued, and applied together inside device_batch)
+# ---------------------------------------------------------------------------
+
+
+def test_add_device_outside_a_batch_is_one_patch(monkeypatch):
+    patches: list = []
+    c, calls = _container(monkeypatch, SNAP, patches=patches)
+    path = c.add_device("/home/u/lib", work_prefix="/work", readonly=True)
+    assert path == "/work/lib"
+    assert calls == ["query", "patch"]
+    (body,) = patches
+    (cfg,) = body["devices"].values()
+    assert cfg == {
+        "type": "disk",
+        "source": "/home/u/lib",
+        "path": "/work/lib",
+        "readonly": "true",
+    }
+
+
+def test_batch_applies_every_change_in_one_patch(monkeypatch, tmp_path):
+    patches: list = []
+    c, calls = _container(monkeypatch, SNAP, patches=patches)
+    with c.device_batch():
+        a = c.add_device("/home/u/a", work_prefix="/work")
+        b = c.add_device("/home/u/b", work_prefix="/work")
+        c.add_config_overlay(tmp_path, "/aiab")
+        c.mask_profile_devices(["eth0"])
+        assert "patch" not in calls  # nothing sent until the block ends
+    assert (a, b) == ("/work/a", "/work/b")
+    assert calls.count("patch") == 1
+    assert calls.count("query") == 1
+    assert len(patches[0]["devices"]) == 4
+
+
+def test_batch_sees_its_own_queued_devices(monkeypatch):
+    # A second mount of a same-named directory has to see the first, queued
+    # but not yet sent, to pick a free path.
+    c, _ = _container(monkeypatch, SNAP)
+    with c.device_batch():
+        first = c.add_device("/home/u/proj", work_prefix="/work")
+        second = c.add_device("/elsewhere/proj", work_prefix="/work")
+        assert c.remove_device("dir-abc")  # existing device, queued removal
+        assert "dir-abc" not in c.devices()
+    assert (first, second) == ("/work/proj", "/work/proj-2")
+
+
+def test_batch_queues_a_repeated_change_once(monkeypatch):
+    c, calls = _container(monkeypatch, SNAP)
+    with c.device_batch():
+        c.add_device("/home/u/a", work_prefix="/work")
+        c.add_device("/home/u/a", work_prefix="/work")  # already queued
+        c.add_config_overlay("/srv/x", "/x")
+        c.add_config_overlay("/srv/x", "/x")
+    assert calls.count("patch") == 1
+
+
+def test_batch_dropped_when_block_raises(monkeypatch):
+    c, calls = _container(monkeypatch, SNAP)
+    with pytest.raises(RuntimeError):
+        with c.device_batch():
+            c.add_device("/home/u/a", work_prefix="/work")
+            raise RuntimeError("boom")
+    assert "patch" not in calls
+    assert set(c.devices()) == {"dir-abc"}  # the queue went with it
+
+
+def test_set_device_source_unchanged_sends_nothing(monkeypatch):
+    c, calls = _container(monkeypatch, SNAP)
+    c.set_device_source("dir-abc", "/work/x")
+    assert calls == ["query"]
+
+
+def test_set_device_source_missing_device_raises(monkeypatch):
+    c, _ = _container(monkeypatch, SNAP)
+    with pytest.raises(LookupError):
+        c.set_device_source("nope", "/somewhere")
+
+
+def _overlay_name(container_path):
+    import hashlib
+
+    return "cfg-" + hashlib.md5(container_path.encode()).hexdigest()[:8]
+
+
+def test_forced_readd_removes_then_adds(monkeypatch, tmp_path):
+    # An unchanged device named again in a PATCH is a no-op, so a forced
+    # re-add has to go out as a removal and then an add.
+    inner = "/home/ubuntu/.copilot/logs"
+    snap = {
+        "status": "Running",
+        "devices": {
+            _overlay_name(inner): {
+                "type": "disk",
+                "source": str(tmp_path),
+                "path": inner,
+            }
+        },
+    }
+    patches: list = []
+    c, calls = _container(
+        monkeypatch, snap, extensions=["device_patch_removal"], patches=patches
+    )
+    with c.device_batch():
+        c.add_config_overlay(tmp_path, inner, container_user=1000, force=True)
+    assert calls.count("patch") == 2
+    assert patches[0] == {"devices": {_overlay_name(inner): None}}
+    assert _overlay_name(inner) in patches[1]["devices"]
+
+
+def test_removal_falls_back_to_cli_without_patch_removal(monkeypatch):
+    c, calls = _container(monkeypatch, SNAP)  # no extensions
+    c.remove_device("dir-abc")
+    assert "config device" in calls
+    assert "patch" not in calls
+
+
+def test_overlay_parent_made_on_host_under_enclosing_mount(monkeypatch, tmp_path):
+    # The session home is mounted from the host, so an overlay's missing parent
+    # inside it is created there, as the host user, without a container exec.
+    home = tmp_path / "home"
+    home.mkdir()
+    shared = tmp_path / "shared.json"
+    shared.write_text("{}")
+    snap = {
+        "status": "Running",
+        "devices": {
+            "claudeconfig": {
+                "type": "disk",
+                "source": str(home),
+                "path": "/home/ubuntu",
+            }
+        },
+    }
+    execs: list = []
+    c, _ = _container(monkeypatch, snap, execs=execs)
+    with c.device_batch():
+        c.add_config_overlay(
+            shared, "/home/ubuntu/.claude/deep/x.json", container_user=1000
+        )
+    assert (home / ".claude" / "deep").is_dir()
+    assert execs == []
+
+
+def test_overlay_parent_made_inside_mount_added_in_same_batch(monkeypatch, tmp_path):
+    # rhema's skill folder sits inside the shared ~/.config/rhema mount; when
+    # both are new, the parent belongs in the shared dir, not the home below.
+    home = tmp_path / "home"
+    rhema = tmp_path / "rhema"
+    skill = tmp_path / "skill"
+    for d in (home, rhema, skill):
+        d.mkdir()
+    snap = {
+        "status": "Running",
+        "devices": {
+            "rhemaconfig": {"type": "disk", "source": str(home), "path": "/h"},
+        },
+    }
+    c, _ = _container(monkeypatch, snap)
+    with c.device_batch():
+        c.add_config_overlay(rhema, "/h/.config/rhema", container_user=1000)
+        c.add_config_overlay(skill, "/h/.config/rhema/skills/s", container_user=1000)
+    assert (rhema / "skills").is_dir()
+    assert not (home / ".config" / "rhema" / "skills").exists()
+
+
+def test_overlay_parent_outside_any_mount_made_in_container(monkeypatch, tmp_path):
+    execs: list = []
+    c, _ = _container(monkeypatch, {"status": "Running", "devices": {}}, execs=execs)
+    with c.device_batch():
+        c.add_config_overlay(tmp_path, "/opt/a/x", container_user=1000)
+        c.add_config_overlay(tmp_path, "/opt/b/y", container_user=1000)
+    (argv,) = execs  # one exec for both
+    assert argv[-3:] == ["-p", "/opt/a", "/opt/b"]
+    assert "--user=1000" in argv

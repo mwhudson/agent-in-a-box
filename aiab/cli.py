@@ -1160,29 +1160,38 @@ def run(
         # isolated profile the profile name is recorded too, so `aiab list` can
         # say which profile a container belongs to.
         session_home = state.session_home_dir(work_dir, home_key)
-        session.set_device_source(f"{agent}config", session_home)
         if isolated:
             session.set_config("user.aiab_profile", profile_name or "")
         session.apply_limits(**state.get_limits(work_dir))
-
         run_cmd = _agent_command(cfg, agent_args, shell)
-        container_cwd, applied_mounts = _apply_session_mounts(
-            session,
-            cfg,
-            work_dir,
-            add_mount,
-            add_mount_rw,
-            config_host_dir,
-            session_home,
-        )
-        proxy_env = _apply_network_policy(conn, session, work_dir, agent, profile_name)
 
-        # Shadow the repo's .git/hooks and .git/config so the agent can't plant
-        # code there that would run on the *host*.
-        # Read-write mounts can themselves be git repos, so guard their .git
-        # too; read-only mounts can't be written, so they need no guard.
-        if not no_git_guard:
-            _apply_git_guard(session, work_dir, container_cwd, applied_mounts)
+        # Every mount and device the session needs is collected and applied to
+        # the container together when the block ends (see
+        # lxd.Container.device_batch), rather than one `lxc` round-trip or
+        # three per mount. Nothing in here may rely on a device it has just
+        # asked for already being in place in the container.
+        with session.device_batch():
+            session.set_device_source(f"{agent}config", session_home)
+            container_cwd, applied_mounts = _apply_session_mounts(
+                session,
+                cfg,
+                work_dir,
+                add_mount,
+                add_mount_rw,
+                config_host_dir,
+                session_home,
+            )
+            proxy_env = _apply_network_policy(
+                conn, session, work_dir, agent, profile_name
+            )
+
+            # Shadow the repo's .git/hooks and .git/config so the agent can't
+            # plant code there that would run on the *host*.
+            # Read-write mounts can themselves be git repos, so guard their
+            # .git too; read-only mounts can't be written, so they need no
+            # guard.
+            if not no_git_guard:
+                _apply_git_guard(session, work_dir, container_cwd, applied_mounts)
 
         # Let the agent tell the host when it is waiting on the user, so the
         # monitor can say so on the desktop (see aiab.attention).
@@ -1854,14 +1863,16 @@ def mount(
                 "Note: container is not running; mounts apply when it next " "starts.",
                 file=sys.stderr,
             )
-        for path in paths:
-            container_path = container.add_device(
-                path, work_prefix=WORK_PREFIX, readonly=readonly
-            )
-            # Guard read-write mounts that are git repos, mirroring `aiab run`,
-            # so the agent can't plant host-firing hooks/config in them.
-            if not readonly:
-                _guard_mount(container, target, path, container_path)
+        with container.device_batch():
+            for path in paths:
+                container_path = container.add_device(
+                    path, work_prefix=WORK_PREFIX, readonly=readonly
+                )
+                # Guard read-write mounts that are git repos, mirroring `aiab
+                # run`, so the agent can't plant host-firing hooks/config in
+                # them.
+                if not readonly:
+                    _guard_mount(container, target, path, container_path)
     if not found:
         print(
             "No containers exist for this directory yet; the mounts are "

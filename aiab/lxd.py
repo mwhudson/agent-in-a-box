@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -32,7 +33,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 from . import StrPath
 
@@ -188,6 +189,7 @@ class Lxd:
 
     def __init__(self, project: str) -> None:
         self.project = project
+        self._extensions: set[str] | None = None
 
     def argv(self, args: list[str]) -> list[str]:
         """Build an `lxc --project <project> ...` argv."""
@@ -220,6 +222,29 @@ class Lxd:
                 )
             return None
         return json.loads(r.stdout)
+
+    def patch(self, path: str, data: dict[str, Any]) -> None:
+        """PATCH a LXD API path in this project with a JSON body (checked)."""
+        sep = "&" if "?" in path else "?"
+        run(
+            [
+                "lxc",
+                "query",
+                "-X",
+                "PATCH",
+                "--data",
+                json.dumps(data),
+                f"{path}{sep}project={self.project}",
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+
+    def has_extension(self, name: str) -> bool:
+        """True if the LXD server has API extension `name` (asked once)."""
+        if self._extensions is None:
+            server = self.query("/1.0") or {}
+            self._extensions = set(server.get("api_extensions") or [])
+        return name in self._extensions
 
     def container(self, name: str) -> Container:
         return Container(self, name)
@@ -269,6 +294,15 @@ class Container:
         # methods call _invalidate() so the next read re-fetches the truth.
         self._snapshot: dict[str, Any] | None = None
         self._snapshot_loaded = False
+        # Device changes queued but not yet sent (see device_batch): name ->
+        # config, or None for a removal. None itself means no batch is open.
+        self._pending: dict[str, dict[str, str] | None] | None = None
+        # Queued devices to remove before re-adding, though unchanged.
+        self._forced: set[str] = set()
+        # Queued mounts whose parent dir to create first, as (dir, user).
+        self._parents: dict[str, tuple[str, int]] = {}
+        # What to tell the user once the queued changes have been applied.
+        self._messages: list[str] = []
 
     def _argv(self, args: list[str]) -> list[str]:
         return self.lxd.argv(args)
@@ -452,16 +486,184 @@ class Container:
         return subprocess.run(argv + ["--"] + list(cmd)).returncode
 
     # -- devices (mounts) --
+    #
+    # Every device change goes through _set_device/_drop_device/_readd_device,
+    # which queue it. Outside a device_batch() the queue is flushed straight
+    # away; inside one it is flushed once, when the batch ends, so a session
+    # that needs a dozen mounts costs a couple of `lxc` calls instead of
+    # several per mount. That is cheap because LXD applies a PATCH's devices
+    # in one go, and on a running container mounts the new disks in path
+    # order, so a mount nested inside another one added in the same request
+    # still lands on top of it.
+
+    @contextlib.contextmanager
+    def device_batch(self) -> Iterator[None]:
+        """Collect device changes made inside the block and apply them together.
+
+        While it is open, devices() (and everything that reads it, like
+        add_device's choice of a free path) sees the queued changes as if they
+        had been made. If the block raises, the queued changes are dropped
+        rather than half-applied. Nested batches join the outer one.
+        """
+        if self._pending is not None:
+            yield
+            return
+        self._pending = {}
+        try:
+            yield
+            self._flush_devices()
+        finally:
+            self._reset_pending()
+
+    def _reset_pending(self) -> None:
+        self._pending = None
+        self._forced = set()
+        self._parents = {}
+        self._messages = []
+
+    def _set_device(self, name: str, config: dict[str, str], message: str = "") -> None:
+        """Queue adding (or replacing) device `name` with `config`."""
+        batching = self._pending is not None
+        if not batching:
+            self._pending = {}
+        assert self._pending is not None
+        self._pending[name] = config
+        if message:
+            self._messages.append(message)
+        if not batching:
+            try:
+                self._flush_devices()
+            finally:
+                self._reset_pending()
+
+    def _drop_device(self, name: str, message: str = "") -> None:
+        """Queue removing device `name` (a no-op if it isn't there)."""
+        batching = self._pending is not None
+        if not batching:
+            self._pending = {}
+        assert self._pending is not None
+        self._pending[name] = None
+        self._forced.discard(name)
+        self._parents.pop(name, None)
+        if message:
+            self._messages.append(message)
+        if not batching:
+            try:
+                self._flush_devices()
+            finally:
+                self._reset_pending()
+
+    def _readd_device(self, name: str, config: dict[str, str]) -> None:
+        """Queue removing and re-adding device `name`, even if it is unchanged.
+
+        A PATCH that names a device with the config it already has changes
+        nothing, so a forced re-add is a removal first and an add after.
+        """
+        self._forced.add(name)
+        self._set_device(name, config)
+
+    def _flush_devices(self) -> None:
+        """Apply the queued device changes: removals first, then additions."""
+        pending = self._pending or {}
+        current = self._local_devices()
+        removals = [
+            n
+            for n, cfg in pending.items()
+            if n in current and (cfg is None or n in self._forced)
+        ]
+        additions = {
+            n: cfg
+            for n, cfg in pending.items()
+            if cfg is not None and (n in self._forced or current.get(n) != cfg)
+        }
+        if removals:
+            self._remove_devices(removals)
+        if additions:
+            self._make_mountpoint_parents(self.devices(), list(additions))
+            self.lxd.patch(f"/1.0/instances/{self.name}", {"devices": additions})
+        if removals or additions:
+            self._invalidate()
+        for message in self._messages:
+            print(message, file=sys.stderr)
+
+    def _remove_devices(self, names: list[str]) -> None:
+        """Remove devices: in one PATCH where LXD allows it, else one by one.
+
+        Setting a device to null in a PATCH removes it only from LXD 6.5 on
+        (the device_patch_removal API extension); older servers get a
+        `config device remove` per device.
+        """
+        if self.lxd.has_extension("device_patch_removal"):
+            self.lxd.patch(
+                f"/1.0/instances/{self.name}", {"devices": {n: None for n in names}}
+            )
+            return
+        for name in names:
+            run(
+                self._argv(["config", "device", "remove", self.name, name]),
+                stdout=subprocess.DEVNULL,
+            )
+
+    def _make_mountpoint_parents(
+        self, devices: dict[str, dict[str, str]], names: list[str]
+    ) -> None:
+        """Create the parent dirs of the queued mounts that asked for it.
+
+        Left to itself, LXD creates a missing mountpoint parent as container
+        root, which falls outside the idmap and shows up unreadable on the
+        host. Where the parent lies inside another disk mount — the session's
+        home, the work dir, a shared config dir — it is created on the host
+        under that mount's source instead, which needs no container round-trip
+        and works even if the outer mount is only being added in this same
+        batch. Anything else falls back to one `mkdir -p` in the container per
+        user, which only helps if the container is running.
+        """
+        in_container: dict[int, list[str]] = {}
+        for name in names:
+            need = self._parents.get(name)
+            if need is None:
+                continue
+            parent, user = need
+            host = _host_path_for(devices, parent, exclude=name)
+            if host is not None:
+                try:
+                    host.mkdir(parents=True, exist_ok=True)
+                    continue
+                except OSError:
+                    pass
+            in_container.setdefault(user, []).append(parent)
+        for user, dirs in in_container.items():
+            self.exec(
+                ["mkdir", "-p", *dirs],
+                user=user,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def _local_devices(self) -> dict[str, dict[str, str]]:
+        """The instance-local devices as LXD has them, without queued changes."""
+        snap = self.snapshot()
+        return snap.get("devices", {}) if snap else {}
 
     def devices(self) -> dict[str, dict[str, str]]:
         """Return the container's instance-local devices dict.
 
         Served from the cached snapshot (see snapshot()), so the many callers
         that check devices before deciding whether to mutate share a single
-        `lxc query` instead of each running their own `config show`.
+        `lxc query` instead of each running their own `config show`. Inside a
+        device_batch() the changes queued so far are included.
         """
-        snap = self.snapshot()
-        return snap.get("devices", {}) if snap else {}
+        devices = self._local_devices()
+        if not self._pending:
+            return devices
+        merged = dict(devices)
+        for name, cfg in self._pending.items():
+            if cfg is None:
+                merged.pop(name, None)
+            else:
+                merged[name] = cfg
+        return merged
 
     def _device_paths(self) -> set[str]:
         """Return the set of container paths already occupied by disk devices."""
@@ -493,25 +695,11 @@ class Container:
             container_path = existing["path"]
             current_ro = str(existing.get("readonly", "false")).lower() == "true"
             if current_ro != readonly:
-                run(
-                    self._argv(
-                        [
-                            "config",
-                            "device",
-                            "set",
-                            self.name,
-                            name,
-                            "readonly",
-                            "true" if readonly else "false",
-                        ]
-                    ),
-                    stdout=subprocess.DEVNULL,
-                )
-                self._invalidate()
                 mode = "read-only" if readonly else "read-write"
-                print(
+                self._set_device(
+                    name,
+                    {**existing, "readonly": "true" if readonly else "false"},
                     f"Set {host_path} -> container:{container_path} to {mode}",
-                    file=sys.stderr,
                 )
             return container_path
 
@@ -528,30 +716,14 @@ class Container:
                 candidate = f"{candidate}-{suffix}"
             container_path = candidate
 
-        # Remove any leftover device from a previous crashed session, then add.
-        subprocess.run(
-            self._argv(["config", "device", "remove", self.name, name]),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        add_cmd = [
-            "config",
-            "device",
-            "add",
-            self.name,
-            name,
-            "disk",
-            f"source={host_path}",
-            f"path={container_path}",
-        ]
+        # Replaces any leftover device of the same name from a previous
+        # crashed session.
+        config = {"type": "disk", "source": host_path, "path": container_path}
         if readonly:
-            add_cmd.append("readonly=true")
-        run(self._argv(add_cmd), stdout=subprocess.DEVNULL)
-        self._invalidate()
+            config["readonly"] = "true"
         mode = " (read-only)" if readonly else ""
-        print(
-            f"Mounted {host_path} -> container:{container_path}{mode}",
-            file=sys.stderr,
+        self._set_device(
+            name, config, f"Mounted {host_path} -> container:{container_path}{mode}"
         )
         return container_path
 
@@ -568,11 +740,7 @@ class Container:
         """Remove a named device, if present. Return True if it was removed."""
         if name not in self.devices():
             return False
-        run(
-            self._argv(["config", "device", "remove", self.name, name]),
-            stdout=subprocess.DEVNULL,
-        )
-        self._invalidate()
+        self._drop_device(name)
         return True
 
     # -- network restriction --
@@ -588,24 +756,14 @@ class Container:
         for name in names:
             if devices.get(name, {}).get("type") == "none":
                 continue
-            run(
-                self._argv(["config", "device", "add", self.name, name, "none"]),
-                stdout=subprocess.DEVNULL,
-            )
-            self._invalidate()
-            print(f"Masked network device '{name}'", file=sys.stderr)
+            self._set_device(name, {"type": "none"}, f"Masked network device '{name}'")
 
     def unmask_profile_devices(self, names: list[str]) -> None:
         """Undo mask_profile_devices: drop the 'none' overrides, if present."""
         devices = self.devices()
         for name in names:
             if devices.get(name, {}).get("type") == "none":
-                run(
-                    self._argv(["config", "device", "remove", self.name, name]),
-                    stdout=subprocess.DEVNULL,
-                )
-                self._invalidate()
-                print(f"Unmasked network device '{name}'", file=sys.stderr)
+                self._drop_device(name, f"Unmasked network device '{name}'")
 
     def init_pid(self) -> int | None:
         """Return the container's init PID, or None if stopped or not found.
@@ -642,60 +800,24 @@ class Container:
             and existing.get("bind", "instance") == bind
         ):
             return
-        self.remove_device(name)
-        run(
-            self._argv(
-                [
-                    "config",
-                    "device",
-                    "add",
-                    self.name,
-                    name,
-                    "proxy",
-                    f"listen={listen}",
-                    f"connect={connect}",
-                    f"bind={bind}",
-                ]
-            ),
-            stdout=subprocess.DEVNULL,
+        self._set_device(
+            name,
+            {"type": "proxy", "listen": listen, "connect": connect, "bind": bind},
         )
-        self._invalidate()
 
     def add_config_dir(self, source: StrPath, container_path: str, name: str) -> None:
         """Add a named config disk device (e.g. the agent's persistent home)."""
-        run(
-            self._argv(
-                [
-                    "config",
-                    "device",
-                    "add",
-                    self.name,
-                    name,
-                    "disk",
-                    f"source={source}",
-                    f"path={container_path}",
-                ]
-            ),
-            stdout=subprocess.DEVNULL,
+        self._set_device(
+            name,
+            {"type": "disk", "source": os.fspath(source), "path": container_path},
         )
-        self._invalidate()
 
     def set_device_source(self, device_name: str, source: StrPath) -> None:
         """Repoint an existing disk device at a new host source."""
-        run(
-            self._argv(
-                [
-                    "config",
-                    "device",
-                    "set",
-                    self.name,
-                    device_name,
-                    f"source={source}",
-                ]
-            ),
-            stdout=subprocess.DEVNULL,
-        )
-        self._invalidate()
+        existing = self.devices().get(device_name)
+        if existing is None:
+            raise LookupError(f"'{self.name}' has no device '{device_name}'")
+        self._set_device(device_name, {**existing, "source": os.fspath(source)})
 
     def config_overlays(self) -> dict[str, str]:
         """Map device name -> container path for the overlays we added.
@@ -730,8 +852,10 @@ class Container:
 
         An already-correct device is left alone; force=True removes and re-adds
         it anyway, which on a running container remounts it. That is how a
-        mount nested inside another overlay is put back on top after a restart,
-        where the order LXD mounted them in isn't ours to pick.
+        mount nested inside another overlay is put back on top after a restart.
+
+        With a non-root container_user, the mountpoint's missing parent dirs
+        are created as that user first (see _make_mountpoint_parents).
         """
         # host_path is handed to lxc / compared against config-show output; the
         # container_path is a path *inside* the container (always POSIX).
@@ -747,51 +871,50 @@ class Container:
         )
         if unchanged and not force:
             return
-        # Create the mountpoint's parent dirs as container_user first. Otherwise
-        # LXD creates any missing parents as container root, which falls outside
-        # the idmap and shows up unreadable on the host.
         parent = str(PurePosixPath(container_path).parent)
         if parent and parent != "/" and container_user != 0:
-            subprocess.run(
-                self._argv(
-                    [
-                        "exec",
-                        self.name,
-                        f"--user={container_user}",
-                        f"--group={container_user}",
-                        "--",
-                        "mkdir",
-                        "-p",
-                        parent,
-                    ]
-                ),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        subprocess.run(
-            self._argv(["config", "device", "remove", self.name, name]),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        add_cmd = [
-            "config",
-            "device",
-            "add",
-            self.name,
-            name,
-            "disk",
-            f"source={host_path}",
-            f"path={container_path}",
-        ]
+            self._parents[name] = (parent, container_user)
+        config = {"type": "disk", "source": host_path, "path": container_path}
         if readonly:
-            add_cmd.append("readonly=true")
-        run(self._argv(add_cmd), stdout=subprocess.DEVNULL)
-        self._invalidate()
-        # A forced re-add of an unchanged device says nothing the user needs;
-        # it happens on every run for every nested overlay.
-        if not unchanged:
-            mode = " (read-only)" if readonly else ""
-            print(
-                f"Overlaid {host_path} -> container:{container_path}{mode}",
-                file=sys.stderr,
-            )
+            config["readonly"] = "true"
+        if unchanged:
+            # A forced re-add of an unchanged device says nothing the user
+            # needs; it happens on every run for every nested overlay.
+            assert existing is not None
+            self._readd_device(name, existing)
+            return
+        mode = " (read-only)" if readonly else ""
+        self._set_device(
+            name, config, f"Overlaid {host_path} -> container:{container_path}{mode}"
+        )
+
+
+def _host_path_for(
+    devices: dict[str, dict[str, str]], container_path: str, exclude: str
+) -> Path | None:
+    """The host path container_path is backed by, if it is inside a disk mount.
+
+    Looks for the innermost writable disk device mounting a host directory at
+    or above container_path (other than `exclude`, the mount being made) and
+    maps container_path into its source. None when no such mount covers it.
+    """
+    best: tuple[str, str] | None = None
+    for name, dev in devices.items():
+        if name == exclude or dev.get("type") != "disk":
+            continue
+        mount, source = dev.get("path"), dev.get("source")
+        if not mount or not source or mount == "/":
+            continue
+        if str(dev.get("readonly", "false")).lower() == "true":
+            continue
+        if container_path != mount and not container_path.startswith(mount + "/"):
+            continue
+        if best is None or len(mount) > len(best[0]):
+            best = (mount, source)
+    if best is None:
+        return None
+    mount, source = best
+    if not Path(source).is_dir():
+        return None
+    rel = container_path[len(mount) :].lstrip("/")
+    return Path(source) / rel if rel else Path(source)
