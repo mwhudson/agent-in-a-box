@@ -78,11 +78,32 @@ def _configure_sudo_proxy_env(container: Container) -> None:
     container.exec(["chmod", "0440", _SUDOERS_D_PATH])
 
 
-# NOTE: the profile.d / sudoers fixups above are written into the template at
-# build time (_create) and refreshed by `aiab upgrade` (upgrade_in_place);
-# session containers inherit them by being cloned from the template, so `aiab
-# run` does no per-session tweak step. The trade-off: a new fixup only reaches
-# a session after its template is rebuilt or the session itself is upgraded.
+# Nothing in an aiab container needs the network to be "online": a restricted
+# session's NIC is masked and its traffic goes through a proxy device instead.
+# But systemd-networkd-wait-online waits for eth0 anyway, and a container that
+# boots without it (or loses it, masked, before it came up) sits out the full
+# two-minute timeout. cloud-init's later stages are ordered after that, and
+# logins after cloud-init, so `aiab run` waiting for the user's systemd manager
+# waits the two minutes too. Masking the unit makes network-online.target
+# reached straight away.
+_WAIT_ONLINE_UNIT = "systemd-networkd-wait-online.service"
+
+
+def _skip_wait_online(container: Container) -> None:
+    """Stop the container's boot waiting for its network to come online."""
+    container.exec(
+        ["systemctl", "mask", _WAIT_ONLINE_UNIT],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+# NOTE: the profile.d / sudoers / wait-online fixups above are written into the
+# template at build time (_create) and refreshed by `aiab upgrade`
+# (upgrade_in_place); session containers inherit them by being cloned from the
+# template, so `aiab run` does no per-session tweak step. The trade-off: a new
+# fixup only reaches a session after its template is rebuilt or the session
+# itself is upgraded.
 
 
 def provision_base(
@@ -200,6 +221,7 @@ def _create(
 
     _add_local_bin_to_path(container)
     _configure_sudo_proxy_env(container)
+    _skip_wait_online(container)
 
     for description, cmd in install_cmds:
         print(description, file=sys.stderr)
@@ -267,6 +289,7 @@ def upgrade_in_place(
     # needs the proxy variables to survive it.
     _add_local_bin_to_path(container)
     _configure_sudo_proxy_env(container)
+    _skip_wait_online(container)
 
     for description, cmd in update_cmds:
         print(description, file=sys.stderr)

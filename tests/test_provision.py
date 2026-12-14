@@ -40,3 +40,13 @@ def test_upgrade_in_place_runs_every_network_step_with_the_env():
     assert len(networked) == 3
     for cmd in networked:
         assert cmd[:2] == ["env", "HTTPS_PROXY=http://127.0.0.1:3129"]
+
+
+def test_upgrade_in_place_masks_wait_online():
+    # Containers built before the fixup pick it up on upgrade, so a restricted
+    # one stops sitting out networkd's two-minute wait for a masked eth0.
+    container: Any = _RecordingContainer()
+    provision.upgrade_in_place(container, update_cmds=[], system_packages=False)
+    assert ["systemctl", "mask", "systemd-networkd-wait-online.service"] in (
+        container.cmds
+    )
